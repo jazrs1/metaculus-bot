@@ -18,6 +18,8 @@ Settings (environment variables, all optional):
     CRITIC_ROUNDS             0 turns the critic off, default 1
     PREDICTIONS_PER_QUESTION  default 3
     PROB_FLOOR                default 0.03
+    HELPER_MODEL              parser/summarizer model when only ANTHROPIC_API_KEY is set
+    MAX_SPEND_USD             stop making model calls once a run has spent this much (0 = no cap)
 """
 
 import argparse
@@ -34,6 +36,7 @@ from forecasting_tools import (  # noqa: E402
     BinaryQuestion,
     GeneralLlm,
     MetaculusClient,
+    MonetaryCostManager,
     ReasonedPrediction,
     clean_indents,
 )
@@ -187,6 +190,40 @@ class EnsembleCriticBot(FallTemplateBot2026):
         return prediction
 
 
+def helper_llms() -> dict:
+    """Parser/summarizer/researcher for an Anthropic-only setup.
+
+    The library picks these from whichever keys exist. With only ANTHROPIC_API_KEY
+    its picks are a retired Claude model (parser, summarizer) and the Metaculus
+    proxy that no longer exists (researcher), so set working ones here.
+    With an OpenRouter or OpenAI key the library defaults work and are left alone.
+    """
+    if (
+        os.getenv("OPENROUTER_API_KEY")
+        or os.getenv("OPENAI_API_KEY")
+        or not os.getenv("ANTHROPIC_API_KEY")
+    ):
+        return {}
+    helper_name = _env("HELPER_MODEL", "anthropic/claude-haiku-5-5")
+    llms: dict = {
+        "parser": GeneralLlm(model=helper_name, timeout=120, allowed_tries=2),
+        "summarizer": GeneralLlm(model=helper_name, timeout=120, allowed_tries=2),
+    }
+    has_search = (
+        (os.getenv("ASKNEWS_CLIENT_ID") and os.getenv("ASKNEWS_SECRET"))
+        or os.getenv("ASKNEWS_API_KEY")
+        or os.getenv("PERPLEXITY_API_KEY")
+        or os.getenv("EXA_API_KEY")
+    )
+    if not has_search:
+        logger.warning(
+            "No search provider key set: forecasting WITHOUT research. "
+            "Add ASKNEWS_CLIENT_ID and ASKNEWS_SECRET before real tournament runs."
+        )
+        llms["researcher"] = "no_research"
+    return llms
+
+
 def make_bot(publish: bool) -> EnsembleCriticBot:
     model_names = [
         name.strip()
@@ -210,7 +247,7 @@ def make_bot(publish: bool) -> EnsembleCriticBot:
         folder_to_save_reports_to=None,
         skip_previously_forecasted_questions=True,
         extra_metadata_in_explanation=True,
-        llms={"default": model_names[0]},
+        llms={"default": model_names[0], **helper_llms()},
     )
 
 
@@ -247,10 +284,16 @@ if __name__ == "__main__":
     else:
         tournament_ids = [client.CURRENT_AI_COMPETITION_ID, client.CURRENT_MINIBENCH_ID]
 
-    for tournament_id in tournament_ids:
-        reports += asyncio.run(
-            bot.forecast_on_tournament(tournament_id, return_exceptions=True)
-        )
+    # Once the cap is passed every further model call raises, so the remaining
+    # questions fail fast instead of spending more. Calls already in flight finish.
+    max_spend = float(_env("MAX_SPEND_USD", "0"))
+    with MonetaryCostManager(max_spend if max_spend > 0 else 1e9) as cost_manager:
+        for tournament_id in tournament_ids:
+            reports += asyncio.run(
+                bot.forecast_on_tournament(tournament_id, return_exceptions=True)
+            )
+        cap = f"${max_spend:.2f}" if max_spend > 0 else "none"
+        print(f"Model spend this run: ${cost_manager.current_usage:.4f} (cap: {cap})")
 
     bot.log_report_summary(reports)
     print_run_summary_banner(reports, will_publish=publish, tournament_url=None)
