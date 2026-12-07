@@ -126,6 +126,23 @@ async def check_percentile_repair(bot):
     fixed, notes = b.repair_percentiles(good, nq)
     assert fixed == good and notes == [], (fixed, notes)
 
+    # Values that already increase are never moved, however close together (practice run 2 bug:
+    # 1, 1.5, 2, 3, 4, 5.5 on a 16-outcome question was stretched to 1, 2, 3.3, 4.7, 6, 7).
+    disc = NumericQuestion(question_text="How many of 15?", id_of_post=4, id_of_question=4, lower_bound=-0.5,
+        upper_bound=15.5, open_lower_bound=False, open_upper_bound=False, cdf_size=17)
+    close = [Percentile(percentile=h, value=v) for h, v in zip(heights, [1, 1.5, 2, 3, 4, 5.5])]
+    fixed, notes = b.repair_percentiles(close, disc)
+    assert fixed == close and notes == [], (fixed, notes)
+    tight = [Percentile(percentile=h, value=v) for h, v in zip(heights, [40, 40.01, 40.02, 40.03, 40.04, 40.05])]
+    fixed, notes = b.repair_percentiles(tight, nq)
+    assert fixed == tight and notes == [], (fixed, notes)
+    # a tie on that discrete question moves only the tied value, by well under one outcome
+    tied = [Percentile(percentile=h, value=v) for h, v in zip(heights, [1, 2, 2, 3, 4, 5])]
+    fixed, notes = b.repair_percentiles(tied, disc)
+    values = [p.value for p in fixed]
+    assert values[:2] == [1, 2] and values[3:] == [3, 4, 5] and 2 < values[2] < 2.5 and notes, fixed
+    NumericDistribution.from_question(fixed, disc).get_cdf()
+
     # Through the bot itself (template code path): the repair runs and the reasoning says so.
     async def date_answer(self, prompt, system_prompt=None): return "Percentile 10: 2027-04-15 ... Percentile 90: 2027-05-29"
     async def parse_dates(text, output_type, **kw):

@@ -96,9 +96,10 @@ def clamp_note(submitted: float, floor: float) -> str:
 
 NO_RESEARCH_TEXT = "No research provider was configured for this run, so this forecast used no outside research."
 
-# Share of probability one CDF bin may hold before Metaculus's rules flatten it.
-# Tied percentiles are spread far enough apart to stay under this.
-_MAX_MASS_PER_BIN = 0.15
+# Metaculus caps how much probability one CDF bin may hold (0.2 on a 200-bin
+# question, proportionally more on discrete ones). Tied percentiles are spread
+# far enough apart to use at most this share of that cap.
+_MAX_MASS_SHARE = 0.75
 # Height of the "nothing before now" anchor added to date forecasts.
 _NOW_ANCHOR_HEIGHT = 0.001
 
@@ -113,7 +114,7 @@ def repair_percentiles(
     - values end up strictly increasing and inside the question's range
     - date questions: no value earlier than the current time, and a tiny anchor
       at "now" so the curve puts (almost) nothing in the past
-    - ties are spread by a step sized to the question's range (about one CDF bin)
+    - ties, and only ties, are spread by a step sized to the question's range
 
     An OPEN bound is the exception to spreading. Several percentiles sitting at
     or past an open bound mean "the answer is beyond the range", so they are
@@ -124,7 +125,8 @@ def repair_percentiles(
     lower = question.lower_bound.timestamp() if is_date else float(question.lower_bound)
     upper = question.upper_bound.timestamp() if is_date else float(question.upper_bound)
     span = upper - lower
-    bin_width = span / max((question.cdf_size or 201) - 1, 1)
+    bins = max((question.cdf_size or 201) - 1, 1)
+    bin_width = span / bins
     notes: list[str] = []
 
     by_height = {round(p.percentile, 6): float(p.value) for p in percentiles}
@@ -187,23 +189,28 @@ def repair_percentiles(
         heights.insert(0, heights[0] / 2)
         values.insert(0, max(floor, values[0] - bin_width))
 
-    # Spread ties. A bigger jump in probability gets a bigger step so that no
-    # single CDF bin has to hold more than Metaculus allows.
+    # Spread ties, and only ties: values that already increase are left alone.
+    # The step is the share of one CDF bin that the tied probability needs to
+    # stay under Metaculus's per-bin limit (a fraction of a bin on discrete
+    # questions, about one bin on continuous ones).
+    mass_per_bin = _MAX_MASS_SHARE * 0.2 * 200 / bins
     steps = [
-        bin_width * max(1.0, (heights[i] - heights[i - 1]) / _MAX_MASS_PER_BIN)
+        bin_width * max(0.05, (heights[i] - heights[i - 1]) / mass_per_bin)
         for i in range(1, len(values))
     ]
     before_spread = list(values)
     for i in range(1, len(values)):
-        values[i] = max(values[i], values[i - 1] + steps[i - 1])
+        if values[i] <= values[i - 1]:
+            values[i] = values[i - 1] + steps[i - 1]
     if values[-1] > ceiling:
         values[-1] = ceiling
         for i in range(len(values) - 2, -1, -1):
-            values[i] = min(values[i], values[i + 1] - steps[i])
+            if values[i] >= values[i + 1]:
+                values[i] = values[i + 1] - steps[i]
     if values[0] < floor:  # range too narrow for those steps: space evenly
         gap = (ceiling - floor) / max(len(values) - 1, 1)
         values = [floor + gap * i for i in range(len(values))]
-    if any(abs(a - b) > 1e-9 * max(1.0, abs(span)) for a, b in zip(values, before_spread)):
+    if values != before_spread:
         notes.append("tied values were spread a small step apart")
 
     return [Percentile(percentile=h, value=v) for h, v in zip(heights, values)], notes
