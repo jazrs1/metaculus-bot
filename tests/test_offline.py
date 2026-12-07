@@ -52,5 +52,112 @@ async def run():
     assert out == "Probability: 60%"
     assert b.clamp_probability(0.001, 0.03) == 0.03 and b.clamp_probability(0.5, 0.03) == 0.5
     assert b._env("NOPE_UNSET", "x") == "x"; os.environ["EMPTY_V"] = ""; assert b._env("EMPTY_V", "y") == "y"
+
+    # --- clamped binary forecasts explain the changed number in the posted reasoning
+    note = "Submitted as 97%: this bot never forecasts below 3% or above 97%."
+    assert all(p.reasoning.rstrip().endswith(note) for p in preds), preds[0].reasoning
+    async def mild(self, prompt, system_prompt=None): return "Probability: 60%"
+    async def parse_60(text, output_type, **kw):
+        from forecasting_tools import BinaryPrediction
+        return BinaryPrediction(prediction_in_decimal=0.6)
+    with patch.object(GeneralLlm, "invoke", mild), patch("main.structure_output", parse_60):
+        unclamped = await bot._run_forecast_on_binary(q, "research")
+    assert unclamped.prediction_value == 0.6 and "Submitted as" not in unclamped.reasoning
+
+    await check_percentile_repair(bot)
+    await check_empty_research(bot, q)
     print("ALL OFFLINE CHECKS PASSED")
+
+
+def strictly_increasing(values):
+    return all(a < b for a, b in zip(values, values[1:]))
+
+
+async def check_percentile_repair(bot):
+    from datetime import datetime, timezone
+    from forecasting_tools import DateQuestion, NumericDistribution, NumericQuestion
+    from forecasting_tools.data_models.numeric_report import DatePercentile, Percentile
+    utc = timezone.utc
+    now = datetime(2026, 12, 7, tzinfo=utc)
+    lower, upper = datetime(2025, 6, 1, tzinfo=utc), datetime(2027, 5, 29, tzinfo=utc)
+    early = datetime(2027, 4, 15, tzinfo=utc)
+    dq = DateQuestion(question_text="When will martial law be lifted?", id_of_post=2, id_of_question=2,
+        lower_bound=lower, upper_bound=upper, open_lower_bound=True, open_upper_bound=True)
+    heights = [0.1, 0.2, 0.4, 0.6, 0.8, 0.9]
+
+    # Question 43324 pattern: 10th percentile at one date, every other percentile at the upper bound.
+    declared = [Percentile(percentile=h, value=(early if h == 0.1 else upper).timestamp()) for h in heights]
+    fixed, notes = b.repair_percentiles(declared, dq, now=now)
+    values = [p.value for p in fixed]
+    assert strictly_increasing(values) and strictly_increasing([p.percentile for p in fixed]), fixed
+    assert all(now.timestamp() <= v <= upper.timestamp() for v in values), fixed
+    assert notes, "the change must be explained in the posted reasoning"
+    cdf = NumericDistribution.from_question(fixed, dq).get_cdf()
+    # the forecast itself must survive: ~80% still says "after the range", ~10% before the early date
+    assert abs(cdf[-1].percentile - 0.2) < 0.03, cdf[-1]
+    assert max(p.percentile for p in cdf if p.value <= now.timestamp()) < 0.03, "mass in the past"
+    at_early = max(p.percentile for p in cdf if p.value <= early.timestamp())
+    assert 0.05 < at_early < 0.13, at_early
+    shown = NumericDistribution.from_question(cdf, dq).get_percentiles_at_target_heights()
+    assert all(p.value >= now.timestamp() for p in shown), shown  # what the comment prints
+
+    # Percentiles in the past and out of order are moved to now, sorted and spread.
+    past = [Percentile(percentile=h, value=datetime(2026, 1 + i, 1, tzinfo=utc).timestamp())
+            for i, h in enumerate(reversed(heights))]
+    past.sort(key=lambda p: p.percentile)
+    fixed, notes = b.repair_percentiles(past, dq, now=now)
+    values = [p.value for p in fixed]
+    assert strictly_increasing(values) and min(values) >= now.timestamp() and max(values) <= upper.timestamp()
+    NumericDistribution.from_question(fixed, dq).get_cdf()
+
+    # Closed bounds: ties at both ends and a value outside the range are spread inside it.
+    nq = NumericQuestion(question_text="How many?", id_of_post=3, id_of_question=3, lower_bound=0, upper_bound=100,
+        open_lower_bound=False, open_upper_bound=False)
+    raw = [0, 0, 50, 100, 100, 140]
+    fixed, notes = b.repair_percentiles([Percentile(percentile=h, value=v) for h, v in zip(heights, raw)], nq)
+    values = [p.value for p in fixed]
+    assert len(fixed) == 6 and strictly_increasing(values) and 0 < values[0] and values[-1] < 100, fixed
+    assert values[2] == 50 and values[1] - values[0] < 3, fixed  # small step, untouched middle
+    cdf = NumericDistribution.from_question(fixed, nq).get_cdf()
+    assert cdf[0].percentile == 0 and abs(cdf[-1].percentile - 1) < 1e-9
+
+    # A healthy forecast is left exactly as it was.
+    good = [Percentile(percentile=h, value=v) for h, v in zip(heights, [10, 20, 40, 60, 80, 90])]
+    fixed, notes = b.repair_percentiles(good, nq)
+    assert fixed == good and notes == [], (fixed, notes)
+
+    # Through the bot itself (template code path): the repair runs and the reasoning says so.
+    async def date_answer(self, prompt, system_prompt=None): return "Percentile 10: 2027-04-15 ... Percentile 90: 2027-05-29"
+    async def parse_dates(text, output_type, **kw):
+        return [DatePercentile(percentile=h, value=early if h == 0.1 else upper) for h in heights]
+    with patch.object(GeneralLlm, "invoke", date_answer), patch("main.structure_output", parse_dates):
+        made = await bot._date_prompt_to_forecast(dq, "You are a professional forecaster ...")
+    declared_values = [p.value for p in made.prediction_value.declared_percentiles]
+    assert strictly_increasing(declared_values) and max(declared_values) <= upper.timestamp()
+    assert "Submitted percentiles differ" in made.reasoning, made.reasoning
+    made.prediction_value.get_cdf()
+
+
+async def check_empty_research(bot, q):
+    from forecasting_tools import BinaryReport, ReasonedPrediction
+    from forecasting_tools.data_models.forecast_report import ResearchWithPredictions
+    async def must_not_run(self, prompt, system_prompt=None):
+        raise AssertionError("summarizer was called with no research")
+    with patch.object(GeneralLlm, "invoke", must_not_run):
+        assert await bot.summarize_research(q, "") == ""
+        assert await bot.summarize_research(q, "  \n ") == ""
+    prediction = ReasonedPrediction(prediction_value=0.4, reasoning="Because.\nProbability: 40%")
+    def comment(research, summary):
+        collection = ResearchWithPredictions(research_report=research, summary_report=summary,
+            errors=[], predictions=[prediction])
+        return bot._create_comment(q, [collection], 0.4, 0.01, 1.0)
+    empty = comment("", "")
+    assert "Research Summary" not in empty and "paste" not in empty.lower(), empty
+    assert b.NO_RESEARCH_TEXT in empty and "Forecaster 1" in empty and "Because." in empty, empty
+    # with real research the summary is still made and shown
+    async def summarize(self, prompt, system_prompt=None): return "Sources say X."
+    with patch.object(GeneralLlm, "invoke", summarize):
+        summary = await bot.summarize_research(q, "Article: X happened.")
+    full = comment("Article: X happened.", summary)
+    assert "### Research Summary" in full and "Sources say X." in full and b.NO_RESEARCH_TEXT not in full, full
 asyncio.run(run())

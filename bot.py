@@ -9,7 +9,12 @@ Built on the Metaculus template (main.py). What this file adds:
    hunts for misread resolution criteria, ignored base rates and overconfidence,
    then the original model writes a revised final answer.
 3. Probability clamp: binary forecasts are kept inside [PROB_FLOOR, 1-PROB_FLOOR]
-   so one confident miss cannot wipe out many good forecasts.
+   so one confident miss cannot wipe out many good forecasts. When the clamp
+   changes a forecast, the posted reasoning says so.
+4. Percentile repair: numeric and date percentiles are made strictly increasing,
+   kept inside the question's range, and (dates) never earlier than now.
+5. No research, no summary: when research is empty the summarizer is not called
+   and the posted comment has no "Research Summary" section.
 
 No human is in the loop at any point (tournament rule).
 
@@ -24,8 +29,10 @@ Settings (environment variables, all optional):
 
 import argparse
 import asyncio
+import contextvars
 import logging
 import os
+from datetime import datetime, timezone
 from typing import Literal
 
 import dotenv
@@ -34,18 +41,24 @@ dotenv.load_dotenv()
 
 from forecasting_tools import (  # noqa: E402
     BinaryQuestion,
+    DateQuestion,
     GeneralLlm,
     MetaculusClient,
+    MetaculusQuestion,
     MonetaryCostManager,
+    NumericDistribution,
+    NumericQuestion,
     ReasonedPrediction,
     clean_indents,
 )
+from forecasting_tools.data_models.numeric_report import Percentile  # noqa: E402
 
 from bot_helpers import (  # noqa: E402
     check_environment,
     print_run_summary_banner,
     print_startup_banner,
 )
+import main  # noqa: E402
 from main import FallTemplateBot2026  # noqa: E402
 
 logger = logging.getLogger(__name__)
@@ -68,6 +81,156 @@ def _env(name: str, default: str) -> str:
 
 def clamp_probability(p: float, floor: float) -> float:
     return max(floor, min(1 - floor, p))
+
+
+def _percent(p: float) -> str:
+    return f"{p * 100:g}%"
+
+
+def clamp_note(submitted: float, floor: float) -> str:
+    return (
+        f"Submitted as {_percent(submitted)}: this bot never forecasts below "
+        f"{_percent(floor)} or above {_percent(1 - floor)}."
+    )
+
+
+NO_RESEARCH_TEXT = "No research provider was configured for this run, so this forecast used no outside research."
+
+# Share of probability one CDF bin may hold before Metaculus's rules flatten it.
+# Tied percentiles are spread far enough apart to stay under this.
+_MAX_MASS_PER_BIN = 0.15
+# Height of the "nothing before now" anchor added to date forecasts.
+_NOW_ANCHOR_HEIGHT = 0.001
+
+
+def repair_percentiles(
+    percentiles: list[Percentile],
+    question: NumericQuestion | DateQuestion,
+    now: datetime | None = None,
+) -> tuple[list[Percentile], list[str]]:
+    """Make declared percentiles safe to submit. Returns (percentiles, notes).
+
+    - values end up strictly increasing and inside the question's range
+    - date questions: no value earlier than the current time, and a tiny anchor
+      at "now" so the curve puts (almost) nothing in the past
+    - ties are spread by a step sized to the question's range (about one CDF bin)
+
+    An OPEN bound is the exception to spreading. Several percentiles sitting at
+    or past an open bound mean "the answer is beyond the range", so they are
+    merged into one point at the bound. Spreading them back into the range
+    would move that probability to just inside the bound and change the forecast.
+    """
+    is_date = isinstance(question, DateQuestion)
+    lower = question.lower_bound.timestamp() if is_date else float(question.lower_bound)
+    upper = question.upper_bound.timestamp() if is_date else float(question.upper_bound)
+    span = upper - lower
+    bin_width = span / max((question.cdf_size or 201) - 1, 1)
+    notes: list[str] = []
+
+    by_height = {round(p.percentile, 6): float(p.value) for p in percentiles}
+    heights = sorted(by_height)
+    original = [by_height[h] for h in heights]
+    values = sorted(original)
+    if values != original:
+        notes.append("values were out of order and were sorted")
+
+    # The library moves anything within this distance of a CLOSED bound onto one
+    # shared value, which would create new ties, so stay just clear of it.
+    buffer = 1 if span > 100 else 0.01 * span
+    floor = lower if question.open_lower_bound else lower + 1.5 * buffer
+    ceiling = upper if question.open_upper_bound else upper - 1.5 * buffer
+
+    now_ts = (now or datetime.now(timezone.utc)).timestamp()
+    floor_is_now = is_date and floor < now_ts < ceiling - bin_width
+    if floor_is_now:
+        floor = now_ts
+
+    # Open upper bound: keep the first percentile that reaches it, drop the rest.
+    if question.open_upper_bound:
+        for i, value in enumerate(values):
+            if value >= upper:
+                if i + 1 < len(values) or value > upper:
+                    notes.append(
+                        f"percentiles from {_percent(heights[i])} up sit at or past the "
+                        "question's upper limit, so they were merged into one point there "
+                        f"({_percent(1 - heights[i])} stays beyond the range)"
+                    )
+                values, heights = values[: i + 1], heights[: i + 1]
+                values[i] = upper
+                break
+    # Open lower bound (and not a date floored at "now"): same idea, mirrored.
+    if question.open_lower_bound and not floor_is_now:
+        for i in range(len(values) - 1, -1, -1):
+            if values[i] <= lower:
+                if i > 0 or values[i] < lower:
+                    notes.append(
+                        f"percentiles up to {_percent(heights[i])} sit at or past the "
+                        "question's lower limit, so they were merged into one point there"
+                    )
+                values, heights = values[i:], heights[i:]
+                values[0] = lower
+                break
+
+    before_clamp = list(values)
+    values = [min(max(v, floor), ceiling) for v in values]
+    if values != before_clamp:
+        notes.append(
+            "values before the current time were moved to now"
+            if floor_is_now and any(v < floor for v in before_clamp)
+            else "values outside the question's range were moved inside it"
+        )
+
+    if floor_is_now and heights[0] > _NOW_ANCHOR_HEIGHT:
+        heights.insert(0, min(_NOW_ANCHOR_HEIGHT, heights[0] / 2))
+        values.insert(0, floor)
+    if len(values) < 2:  # the library needs two points to draw a curve
+        heights.insert(0, heights[0] / 2)
+        values.insert(0, max(floor, values[0] - bin_width))
+
+    # Spread ties. A bigger jump in probability gets a bigger step so that no
+    # single CDF bin has to hold more than Metaculus allows.
+    steps = [
+        bin_width * max(1.0, (heights[i] - heights[i - 1]) / _MAX_MASS_PER_BIN)
+        for i in range(1, len(values))
+    ]
+    before_spread = list(values)
+    for i in range(1, len(values)):
+        values[i] = max(values[i], values[i - 1] + steps[i - 1])
+    if values[-1] > ceiling:
+        values[-1] = ceiling
+        for i in range(len(values) - 2, -1, -1):
+            values[i] = min(values[i], values[i + 1] - steps[i])
+    if values[0] < floor:  # range too narrow for those steps: space evenly
+        gap = (ceiling - floor) / max(len(values) - 1, 1)
+        values = [floor + gap * i for i in range(len(values))]
+    if any(abs(a - b) > 1e-9 * max(1.0, abs(span)) for a, b in zip(values, before_spread)):
+        notes.append("tied values were spread a small step apart")
+
+    return [Percentile(percentile=h, value=v) for h, v in zip(heights, values)], notes
+
+
+# Notes from repair_percentiles for the forecast being made in the current task,
+# so they can be added to that forecast's posted reasoning.
+_repair_notes: contextvars.ContextVar[list[str] | None] = contextvars.ContextVar(
+    "repair_notes", default=None
+)
+
+
+class _RepairedDistribution(NumericDistribution):
+    """main.py builds every numeric/date forecast through
+    NumericDistribution.from_question. Pointing main's name at this class runs
+    repair_percentiles first, without editing the template."""
+
+    @classmethod
+    def from_question(cls, percentiles, question, standardize_cdf=None):
+        fixed, notes = repair_percentiles(percentiles, question)
+        collected = _repair_notes.get()
+        if collected is not None:
+            collected.extend(notes)
+        return NumericDistribution.from_question(fixed, question, standardize_cdf)
+
+
+main.NumericDistribution = _RepairedDistribution
 
 
 class CriticLlm(GeneralLlm):
@@ -184,10 +347,63 @@ class EnsembleCriticBot(FallTemplateBot2026):
         self, question: BinaryQuestion, prompt: str
     ) -> ReasonedPrediction[float]:
         prediction = await super()._binary_prompt_to_forecast(question, prompt)
-        prediction.prediction_value = clamp_probability(
-            prediction.prediction_value, self._probability_floor
-        )
+        clamped = clamp_probability(prediction.prediction_value, self._probability_floor)
+        if clamped != prediction.prediction_value:
+            # Without this line the comment would show two different final numbers.
+            prediction.reasoning = (
+                f"{prediction.reasoning.rstrip()}\n\n"
+                f"{clamp_note(clamped, self._probability_floor)}"
+            )
+        prediction.prediction_value = clamped
         return prediction
+
+    async def _with_repair_note(self, forecast_coroutine) -> ReasonedPrediction:
+        notes: list[str] = []
+        _repair_notes.set(notes)
+        try:
+            prediction = await forecast_coroutine
+        finally:
+            _repair_notes.set(None)
+        if notes:
+            prediction.reasoning = (
+                f"{prediction.reasoning.rstrip()}\n\n"
+                f"Submitted percentiles differ from the ones above: {'; '.join(notes)}."
+            )
+        return prediction
+
+    async def _numeric_prompt_to_forecast(self, question, prompt):
+        return await self._with_repair_note(
+            super()._numeric_prompt_to_forecast(question, prompt)
+        )
+
+    async def _date_prompt_to_forecast(self, question, prompt):
+        return await self._with_repair_note(
+            super()._date_prompt_to_forecast(question, prompt)
+        )
+
+    async def summarize_research(self, question: MetaculusQuestion, research: str) -> str:
+        if not research or not research.strip():
+            return ""  # nothing to summarize: no model call, no section in the comment
+        return await super().summarize_research(question, research)
+
+    @classmethod
+    def _format_and_expand_research_summary(
+        cls, report_number, report_type, predicted_research
+    ) -> str:
+        text = super()._format_and_expand_research_summary(
+            report_number, report_type, predicted_research
+        )
+        summary = predicted_research.summary_report
+        if summary and summary.strip():
+            return text
+        return text.split("### Research Summary")[0].rstrip() + "\n"
+
+    @classmethod
+    def _format_main_research(cls, report_number, predicted_research) -> str:
+        research = predicted_research.research_report
+        if not research or not research.strip():
+            return f"## Report {report_number} Research\n{NO_RESEARCH_TEXT}"
+        return super()._format_main_research(report_number, predicted_research)
 
 
 def helper_llms() -> dict:

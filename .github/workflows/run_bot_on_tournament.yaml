@@ -15,6 +15,7 @@ concurrency:
 jobs:
   forecast_job:
     runs-on: ubuntu-latest # determines the machine that will run the job - keep as is
+    timeout-minutes: 30
     steps: # sets up the steps that will be run in order
       # setup repository with all necessary dependencies - keep as is
       - name: Check out repository
@@ -34,6 +35,7 @@ jobs:
         # this reads the environment variables from the github repository.
         # Store under Settings --> Secrets and variables --> Actions
         env:
+          MAX_SPEND_USD: "3" # hard stop per run; calls already in flight can overshoot slightly
           FORECAST_MODELS: ${{ vars.FORECAST_MODELS }}
           CRITIC_ROUNDS: ${{ vars.CRITIC_ROUNDS }}
           PREDICTIONS_PER_QUESTION: ${{ vars.PREDICTIONS_PER_QUESTION }}

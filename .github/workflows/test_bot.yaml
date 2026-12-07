@@ -2,6 +2,10 @@ name: Test Bot
 
 on:
   workflow_dispatch:
+    inputs:
+      max_spend_usd:
+        description: "Stop making model calls once the run has spent this many dollars"
+        default: "1"
 
 # Add concurrency group to prevent parallel runs
 concurrency:
@@ -33,7 +37,7 @@ jobs:
         # this reads the environment variables from the github repository.
         # Store under Settings --> Secrets and variables --> Actions
         env:
-          MAX_SPEND_USD: "4" # hard stop for the practice run; real spend can overshoot slightly
+          MAX_SPEND_USD: ${{ inputs.max_spend_usd || '1' }} # hard stop; calls already in flight can overshoot slightly
           FORECAST_MODELS: ${{ vars.FORECAST_MODELS }}
           CRITIC_ROUNDS: ${{ vars.CRITIC_ROUNDS }}
           PREDICTIONS_PER_QUESTION: ${{ vars.PREDICTIONS_PER_QUESTION }}
