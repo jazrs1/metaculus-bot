@@ -1,6 +1,8 @@
 ###  Specific to Project ###
 benchmarks/
 sandbox.py
+# MiniBench per-cycle spend ledger (kept in the Actions cache, never committed)
+.minibench_spend/
 
 
 ### General gitignore ###

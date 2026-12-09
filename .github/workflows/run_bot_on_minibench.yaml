@@ -1,0 +1,90 @@
+name: Forecast on MiniBench
+
+# MiniBench only: Sonnet 5.5 forecasts, Haiku 5.5 helpers, $10 spend cap per two-week cycle.
+#
+# MiniBench questions are published around the clock over about two days per cycle and each
+# stays open for only 3 hours, so this checks every 20 minutes (offset from the seasonal
+# workflow). A run with no new questions makes no model calls.
+#
+# OFF by default. Scheduled runs only happen when the repository variable MINIBENCH_LIVE is
+# "true", and then they post forecasts and comments. Manual runs (Run workflow) post only
+# when the "publish" box is ticked; otherwise they are dry runs.
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Post forecasts and comments to Metaculus (unticked = dry run)"
+        type: boolean
+        default: false
+      max_questions:
+        description: "Forecast at most this many questions (blank = all open)"
+        default: ""
+  schedule:
+    - cron: "13,33,53 * * * *"
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  minibench_job:
+    if: github.event_name == 'workflow_dispatch' || vars.MINIBENCH_LIVE == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.3.0
+        with:
+          version: "0.13.1"
+      - name: Install dependencies
+        run: uv sync --locked
+      # The per-cycle spend ledger lives in the Actions cache: each run restores the newest
+      # copy, adds what it spent, and saves a new copy. The ledger is keyed by MiniBench
+      # tournament id inside the file, so a new cycle starts again at $0.
+      - name: Restore spend ledger
+        uses: actions/cache/restore@v4
+        with:
+          path: .minibench_spend
+          key: minibench-spend-${{ github.run_id }}
+          restore-keys: minibench-spend-
+      - name: Note ledger state before the run
+        run: echo "LEDGER_HASH_BEFORE=${{ hashFiles('.minibench_spend/ledger.json') }}" >> "$GITHUB_ENV"
+      - name: Run bot on MiniBench
+        run: |
+          ARGS="--mode minibench"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$PUBLISH_INPUT" != "true" ]; then
+            ARGS="$ARGS --no-publish"
+          fi
+          if [ -n "$MAX_QUESTIONS" ]; then
+            case "$MAX_QUESTIONS" in
+              *[!0-9]*) echo "max_questions must be a whole number"; exit 1 ;;
+            esac
+            ARGS="$ARGS --max-questions $MAX_QUESTIONS"
+          fi
+          uv run python bot.py $ARGS
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PUBLISH_INPUT: ${{ inputs.publish }}
+          MAX_QUESTIONS: ${{ inputs.max_questions }}
+          MINIBENCH_CYCLE_CAP_USD: "10"
+          MINIBENCH_RESERVE_USD: "0.5"
+          MAX_SPEND_USD: "3" # extra per-run stop inside the cycle cap
+          CRITIC_ROUNDS: ${{ vars.CRITIC_ROUNDS }}
+          PREDICTIONS_PER_QUESTION: ${{ vars.PREDICTIONS_PER_QUESTION }}
+          METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          ASKNEWS_CLIENT_ID: ${{ secrets.ASKNEWS_CLIENT_ID }}
+          ASKNEWS_SECRET: ${{ secrets.ASKNEWS_SECRET }}
+          PERPLEXITY_API_KEY: ${{ secrets.PERPLEXITY_API_KEY }}
+          EXA_API_KEY: ${{ secrets.EXA_API_KEY }}
+      - name: Save spend ledger
+        if: always() && hashFiles('.minibench_spend/ledger.json') != '' && hashFiles('.minibench_spend/ledger.json') != env.LEDGER_HASH_BEFORE
+        uses: actions/cache/save@v4
+        with:
+          path: .minibench_spend
+          key: minibench-spend-${{ github.run_id }}

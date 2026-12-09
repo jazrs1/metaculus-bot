@@ -25,17 +25,27 @@ Settings (environment variables, all optional):
     PROB_FLOOR                default 0.03
     HELPER_MODEL              parser/summarizer model when only ANTHROPIC_API_KEY is set
     MAX_SPEND_USD             stop making model calls once a run has spent this much (0 = no cap)
+
+MiniBench mode (--mode minibench) ignores FORECAST_MODELS and HELPER_MODEL: it always
+forecasts with MINIBENCH_FORECAST_MODEL and uses MINIBENCH_HELPER_MODEL for parsing,
+summarizing and search filtering. It also keeps a spend cap per two-week MiniBench cycle:
+    MINIBENCH_CYCLE_CAP_USD   total model spend allowed per MiniBench cycle, default 10
+    MINIBENCH_RESERVE_USD     stop starting new questions once less than this is left, default 0.5
+    MINIBENCH_SPEND_LEDGER    JSON file that carries the cycle's spend between runs
 """
 
 import argparse
 import asyncio
 import contextvars
+import json
 import logging
 import os
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Literal
 
 import dotenv
+import requests
 
 dotenv.load_dotenv()
 
@@ -68,6 +78,10 @@ DEFAULT_MODELS = (
     "openrouter/openai/gpt-6.2-sol,"
     "openrouter/google/gemini-4-neon"
 )
+MINIBENCH_FORECAST_MODEL = "anthropic/claude-sonnet-5-5"
+MINIBENCH_HELPER_MODEL = "anthropic/claude-haiku-5-5"
+DEFAULT_LEDGER_PATH = ".minibench_spend/ledger.json"
+METACULUS_API = "https://www.metaculus.com/api"
 # Every forecasting prompt in the template opens with this phrase. The critic
 # only runs on those prompts, never on research or parsing calls.
 FORECAST_PROMPT_MARKER = "professional forecaster"
@@ -447,12 +461,45 @@ def helper_llms() -> dict:
     return llms
 
 
-def make_bot(publish: bool) -> EnsembleCriticBot:
-    model_names = [
-        name.strip()
-        for name in _env("FORECAST_MODELS", DEFAULT_MODELS).split(",")
-        if name.strip()
-    ]
+def minibench_helper_llms() -> dict:
+    """Parser, summarizer and researcher for MiniBench mode, pinned to Haiku.
+
+    Unlike helper_llms(), this never falls back to the library's key-based picks
+    (gpt-4o-mini, older Claude models, gpt-4o-search-preview)."""
+    helper = GeneralLlm(model=MINIBENCH_HELPER_MODEL, temperature=0.3, timeout=120, allowed_tries=2)
+    if (os.getenv("ASKNEWS_CLIENT_ID") and os.getenv("ASKNEWS_SECRET")) or os.getenv("ASKNEWS_API_KEY"):
+        researcher: str | GeneralLlm = "asknews/news-summaries"
+    elif os.getenv("EXA_API_KEY"):
+        researcher = f"smart-searcher/{MINIBENCH_HELPER_MODEL}"  # Haiku filters the search results
+    elif os.getenv("PERPLEXITY_API_KEY"):
+        researcher = GeneralLlm(model="perplexity/sonar-pro", temperature=0.1)
+    else:
+        logger.warning("No search provider key set: MiniBench forecasts will use no outside research.")
+        researcher = "no_research"
+    return {"parser": helper, "summarizer": helper, "researcher": researcher}
+
+
+def assert_no_fable(bot: "EnsembleCriticBot") -> None:
+    """MiniBench mode must never call a Claude Fable model."""
+    names = [llm.model for llm in bot._ensemble]
+    names += [llm.critic.model for llm in bot._ensemble if llm.critic is not None]
+    names += [GeneralLlm.to_model_name(value) for value in bot._llms.values() if value]
+    bad = [name for name in names if "fable" in str(name).lower()]
+    if bad:
+        raise SystemExit(f"Refusing to run MiniBench mode with a Fable model: {bad}")
+
+
+def make_bot(publish: bool, mode: str = "tournament") -> EnsembleCriticBot:
+    if mode == "minibench":
+        model_names = [MINIBENCH_FORECAST_MODEL]
+        extra_llms = minibench_helper_llms()
+    else:
+        model_names = [
+            name.strip()
+            for name in _env("FORECAST_MODELS", DEFAULT_MODELS).split(",")
+            if name.strip()
+        ]
+        extra_llms = helper_llms()
     critic_rounds = int(_env("CRITIC_ROUNDS", "1"))
     predictions = int(_env("PREDICTIONS_PER_QUESTION", "3"))
     floor = float(_env("PROB_FLOOR", "0.03"))
@@ -470,8 +517,134 @@ def make_bot(publish: bool) -> EnsembleCriticBot:
         folder_to_save_reports_to=None,
         skip_previously_forecasted_questions=True,
         extra_metadata_in_explanation=True,
-        llms={"default": model_names[0], **helper_llms()},
+        llms={"default": model_names[0], **extra_llms},
     )
+
+
+################################ MINIBENCH CYCLE SPEND CAP ################################
+
+
+def resolve_minibench_cycle() -> tuple[int, str]:
+    """The "minibench" slug always points at the current two-week cycle; each cycle
+    is its own tournament with its own id, which keys the spend ledger."""
+    response = requests.get(
+        f"{METACULUS_API}/projects/tournaments/minibench/",
+        headers={"Authorization": f"Token {os.getenv('METACULUS_TOKEN', '')}"},
+        timeout=30,
+    )
+    response.raise_for_status()
+    data = response.json()
+    return int(data["id"]), str(data.get("name") or "MiniBench")
+
+
+def load_ledger(path: Path) -> dict:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+
+
+def record_spend(path: Path, cycle_id: int, cycle_name: str, amount: float) -> float:
+    """Add amount to the cycle's total and return the new total."""
+    ledger = load_ledger(path)
+    entry = ledger.setdefault(str(cycle_id), {"name": cycle_name, "spent_usd": 0.0})
+    entry["spent_usd"] = round(entry["spent_usd"] + amount, 6)
+    entry["updated"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(ledger, indent=2), encoding="utf-8")
+    return entry["spent_usd"]
+
+
+def is_cost_limit_error(item) -> bool:
+    return isinstance(item, BaseException) and "exceeding the hard limit" in str(item)
+
+
+async def forecast_minibench(
+    bot: EnsembleCriticBot,
+    client: MetaculusClient,
+    tournament_id: int,
+    cost_manager: MonetaryCostManager,
+    reserve: float,
+    max_questions: int | None,
+    post_ids: list[int] | None,
+) -> list:
+    """Forecast one question at a time, stopping before the budget runs out."""
+    if post_ids:
+        questions = [client.get_question_by_post_id(pid) for pid in post_ids]
+    else:
+        questions = client.get_all_open_questions_from_tournament(tournament_id)
+        if bot.skip_previously_forecasted_questions:
+            questions = [q for q in questions if not q.already_forecasted]
+    if max_questions is not None:
+        questions = questions[:max_questions]
+    print(f"MiniBench questions to forecast this run: {len(questions)}")
+
+    reports: list = []
+    for index, question in enumerate(questions):
+        if cost_manager.amount_left < reserve:
+            message = (
+                f"MiniBench spend cap reached: ${cost_manager.amount_left:.4f} left, below the "
+                f"${reserve:.2f} reserve. Stopped forecasting; {len(questions) - index} question(s) skipped."
+            )
+            logger.warning(message)
+            print(message)
+            break
+        before = cost_manager.current_usage
+        results = await bot.forecast_questions([question], return_exceptions=True)
+        if not results:  # skipped as already forecasted
+            continue
+        report = results[0]
+        reports.append(report)
+        print(f"Question cost: ${cost_manager.current_usage - before:.4f} | {question.page_url}")
+        if is_cost_limit_error(report):
+            message = "MiniBench spend cap reached during a question. Stopped forecasting."
+            logger.warning(message)
+            print(message)
+            break
+    return reports
+
+
+def run_minibench(bot: EnsembleCriticBot, client: MetaculusClient, args) -> list:
+    cycle_id, cycle_name = resolve_minibench_cycle()
+    cap = float(_env("MINIBENCH_CYCLE_CAP_USD", "10"))
+    reserve = float(_env("MINIBENCH_RESERVE_USD", "0.5"))
+    ledger_path = Path(_env("MINIBENCH_SPEND_LEDGER", DEFAULT_LEDGER_PATH))
+    spent = load_ledger(ledger_path).get(str(cycle_id), {}).get("spent_usd", 0.0)
+    remaining = cap - spent
+    print(
+        f"MiniBench cycle: {cycle_name} (tournament {cycle_id}) | spent so far ${spent:.4f} "
+        f"of ${cap:.2f} | left ${max(remaining, 0):.4f}"
+    )
+    if remaining < reserve:
+        message = (
+            f"MiniBench spend cap reached for {cycle_name}: ${spent:.4f} of ${cap:.2f} spent. "
+            "Not forecasting until the next cycle."
+        )
+        logger.warning(message)
+        print(message)
+        return []
+
+    max_spend = float(_env("MAX_SPEND_USD", "0"))
+    run_cap = min(remaining, max_spend) if max_spend > 0 else remaining
+    reports: list = []
+    with MonetaryCostManager(run_cap) as cost_manager:
+        try:
+            reports = asyncio.run(
+                forecast_minibench(
+                    bot, client, cycle_id, cost_manager, reserve, args.max_questions, args.post_ids
+                )
+            )
+        finally:
+            # Record the spend even if the run crashed: the money is gone either way.
+            used = cost_manager.current_usage
+            total = record_spend(ledger_path, cycle_id, cycle_name, used) if used > 0 else spent
+            print(f"Model spend this run: ${used:.4f} | cycle total ${total:.4f} of ${cap:.2f}")
+    if reports and cost_manager.current_usage == 0:
+        logger.warning(
+            "Forecasts were made but the tracked cost is $0: cost tracking is not working, "
+            "so the spend cap cannot protect this run."
+        )
+    return reports
 
 
 if __name__ == "__main__":
@@ -489,21 +662,48 @@ if __name__ == "__main__":
         action="store_true",
         help="Forecast without posting anything to Metaculus",
     )
+    parser.add_argument(
+        "--max-questions",
+        type=int,
+        default=None,
+        help="MiniBench mode only: forecast at most this many questions this run",
+    )
+    parser.add_argument(
+        "--post-ids",
+        type=lambda s: [int(x) for x in s.split(",") if x.strip()],
+        default=None,
+        help="MiniBench mode only: forecast these post IDs instead of the open questions "
+        "(for dry runs; combine with --no-publish)",
+    )
+    parser.add_argument(
+        "--save-reports",
+        default=None,
+        help="MiniBench mode only: folder to save each forecast report (with its comment) as JSON",
+    )
     args = parser.parse_args()
     run_mode: Literal["tournament", "minibench", "test_questions"] = args.mode
 
     check_environment(strict=True)
     publish = not args.no_publish
     print_startup_banner(run_mode, will_publish=publish)
-    bot = make_bot(publish)
+    bot = make_bot(publish, run_mode)
     client = MetaculusClient()
+
+    if run_mode == "minibench":
+        assert_no_fable(bot)
+        if args.post_ids:
+            bot.skip_previously_forecasted_questions = False
+        if args.save_reports:
+            bot.folder_to_save_reports_to = args.save_reports
+        reports = run_minibench(bot, client, args)
+        bot.log_report_summary(reports)
+        print_run_summary_banner(reports, will_publish=publish, tournament_url=None)
+        raise SystemExit(0)
 
     reports: list = []
     if run_mode == "test_questions":
         bot.skip_previously_forecasted_questions = False
         tournament_ids = ["bot-testing-area"]
-    elif run_mode == "minibench":
-        tournament_ids = [client.CURRENT_MINIBENCH_ID]
     else:
         tournament_ids = [client.CURRENT_AI_COMPETITION_ID, client.CURRENT_MINIBENCH_ID]
 
