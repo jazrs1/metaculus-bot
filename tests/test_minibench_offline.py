@@ -29,6 +29,15 @@ def check_models():
         assert bot._ensemble[0].critic_rounds == 0
         # tournament mode still reads FORECAST_MODELS exactly as before
         assert [llm.model for llm in b.make_bot(False)._ensemble] == ["anthropic/claude-fable-5-2"]
+    # the repo variables as they are set today must not change MiniBench either
+    with patch.dict(os.environ, {"FORECAST_MODELS": SONNET, "CRITIC_ROUNDS": "0", "PREDICTIONS_PER_QUESTION": "1"}):
+        mb = b.make_bot(False, "minibench")
+        assert mb.predictions_per_research_report == 3 and mb._ensemble[0].critic_rounds == 0
+        assert GeneralLlm.to_model_name(mb._llms["parser"]) == HAIKU
+        # tournament / test mode never forecast MiniBench, so MiniBench only runs with the settings above
+        client = SimpleNamespace(CURRENT_AI_COMPETITION_ID="seasonal", CURRENT_MINIBENCH_ID="minibench")
+        assert b.non_minibench_tournament_ids("tournament", client) == ["seasonal"]
+        assert b.non_minibench_tournament_ids("test_questions", client) == ["bot-testing-area"]
     # the guard does fire on a Fable model
     bot._ensemble[0].critic = GeneralLlm(model="anthropic/claude-fable-5-2")
     try:

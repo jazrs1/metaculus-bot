@@ -86,6 +86,8 @@ MINIBENCH_CRITIC_ROUNDS = 0
 # "asknews/news-summaries" preset also runs a "news knowledge" archive search
 # (5 calls), so MiniBench mode uses this instead.
 LATEST_NEWS_RESEARCHER = "asknews/latest-news"
+RATE_LIMIT_WAIT_SECONDS = 10  # wait after an AskNews HTTP 429 before retrying
+RATE_LIMIT_RETRIES = 2  # retries after the first 429; then the question is skipped
 
 
 class SearchFailedError(RuntimeError):
@@ -473,9 +475,12 @@ class EnsembleCriticBot(FallTemplateBot2026):
 
 
 async def search_latest_news(query: str) -> str:
-    """Exactly one AskNews search with the "latest news" strategy (1 call).
-    Never uses "news knowledge" or any other archive search (5 calls)."""
+    """One AskNews search with the "latest news" strategy (1 call), never "news knowledge"
+    or any other archive search (5 calls). On an HTTP 429 (rate or concurrency limit) it
+    waits RATE_LIMIT_WAIT_SECONDS and retries, at most RATE_LIMIT_RETRIES times, then
+    raises so the question is skipped. Any other error raises at once."""
     from asknews_sdk import AsyncAskNewsSDK
+    from asknews_sdk.errors import ConcurrencyLimitExceededError, RateLimitExceededError
     from forecasting_tools import AskNewsSearcher
 
     searcher = AskNewsSearcher()  # reads the credentials, raises if none are set
@@ -485,12 +490,23 @@ async def search_latest_news(query: str) -> str:
         api_key=searcher.api_key,
         scopes={"news"},
     ) as ask:
-        response = await ask.news.search_news(
-            query=query,
-            n_articles=6,
-            return_type="both",
-            strategy="latest news",
-        )
+        for attempt in range(RATE_LIMIT_RETRIES + 1):
+            try:
+                response = await ask.news.search_news(
+                    query=query,
+                    n_articles=6,
+                    return_type="both",
+                    strategy="latest news",
+                )
+                break
+            except (RateLimitExceededError, ConcurrencyLimitExceededError) as error:
+                if attempt == RATE_LIMIT_RETRIES:
+                    raise
+                logger.warning(
+                    f"AskNews rate limit ({error}); retry {attempt + 1} of {RATE_LIMIT_RETRIES} "
+                    f"in {RATE_LIMIT_WAIT_SECONDS}s"
+                )
+                await asyncio.sleep(RATE_LIMIT_WAIT_SECONDS)
     articles = response.as_dicts
     if not articles:
         return ""
@@ -681,6 +697,16 @@ async def forecast_minibench(
     return reports
 
 
+def non_minibench_tournament_ids(mode: str, client: MetaculusClient) -> list:
+    """Tournaments for tournament / test_questions mode. MiniBench is never included:
+    it runs only in MiniBench mode (its own workflow), which pins 3 Sonnet forecasts, no
+    critic, Haiku helpers and the per-cycle spend cap. Tournament mode reads the
+    FORECAST_MODELS / CRITIC_ROUNDS / PREDICTIONS_PER_QUESTION variables and has no cycle cap."""
+    if mode == "test_questions":
+        return ["bot-testing-area"]
+    return [client.CURRENT_AI_COMPETITION_ID]
+
+
 def minibench_exit_code(reports: list) -> int:
     """1 if questions were attempted and every one was skipped by a failed search, else 0."""
     if reports and all(is_search_failure(report) for report in reports):
@@ -738,7 +764,7 @@ if __name__ == "__main__":
         "--mode",
         choices=["tournament", "minibench", "test_questions"],
         default="tournament",
-        help="tournament = seasonal tournament + MiniBench (default); "
+        help="tournament = seasonal tournament only (default); "
         "minibench = MiniBench only; test_questions = bot testing area",
     )
     parser.add_argument(
@@ -790,9 +816,7 @@ if __name__ == "__main__":
     reports: list = []
     if run_mode == "test_questions":
         bot.skip_previously_forecasted_questions = False
-        tournament_ids = ["bot-testing-area"]
-    else:
-        tournament_ids = [client.CURRENT_AI_COMPETITION_ID, client.CURRENT_MINIBENCH_ID]
+    tournament_ids = non_minibench_tournament_ids(run_mode, client)
 
     # Once the cap is passed every further model call raises, so the remaining
     # questions fail fast instead of spending more. Calls already in flight finish.

@@ -56,5 +56,52 @@ async def check_failed_search_skips_question():
     assert b.minibench_exit_code([]) == 0  # nothing to forecast is not a failure
 
 
+class RateLimitedNews:
+    """Stands in for AsyncAskNewsSDK; the first `limited` searches get an HTTP 429."""
+    calls = 0
+    limited = 0
+
+    def __init__(self, **kwargs): self.news = self
+    async def __aenter__(self): return self
+    async def __aexit__(self, *exc): return False
+
+    async def search_news(self, **kwargs):
+        from types import SimpleNamespace
+        from asknews_sdk.errors import RateLimitExceededError
+        RateLimitedNews.calls += 1
+        if RateLimitedNews.calls <= RateLimitedNews.limited:
+            raise RateLimitExceededError(response=None)
+        return SimpleNamespace(as_dicts=[])
+
+
+async def check_rate_limit_retries():
+    import asknews_sdk
+    q = FakeClient(1).questions[0]
+    env = {k: v for k, v in os.environ.items() if k not in SEARCH_KEYS}
+    env["ASKNEWS_API_KEY"] = "k"
+    waits = []
+
+    async def fake_sleep(seconds):
+        waits.append(seconds)
+
+    with patch.dict(os.environ, env, clear=True), \
+         patch.object(asknews_sdk, "AsyncAskNewsSDK", RateLimitedNews), \
+         patch.object(b.asyncio, "sleep", fake_sleep):
+        bot = b.make_bot(False, "minibench")
+        # one 429, then success: research comes back, one 10 s wait
+        RateLimitedNews.calls, RateLimitedNews.limited = 0, 1
+        assert await bot.run_research(q) == ""
+        assert RateLimitedNews.calls == 2 and waits == [10], (RateLimitedNews.calls, waits)
+        # three 429s: two retries, then the question is skipped
+        RateLimitedNews.calls, RateLimitedNews.limited, waits[:] = 0, 3, []
+        try:
+            await bot.run_research(q)
+            raise AssertionError("three 429s should skip the question")
+        except b.SearchFailedError:
+            pass
+        assert RateLimitedNews.calls == 3 and waits == [10, 10], (RateLimitedNews.calls, waits)
+
+
 asyncio.run(check_failed_search_skips_question())
-print("MINIBENCH SEARCH-FAILURE CHECK PASSED")
+asyncio.run(check_rate_limit_retries())
+print("MINIBENCH SEARCH-FAILURE CHECKS PASSED")
