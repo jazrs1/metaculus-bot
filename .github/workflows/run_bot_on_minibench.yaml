@@ -1,6 +1,7 @@
 name: Forecast on MiniBench
 
-# MiniBench only: Sonnet 5.5 forecasts, Haiku 5.5 helpers, $10 spend cap per two-week cycle.
+# MiniBench only: 3 Sonnet 5.5 forecasts per question (no critic), Haiku 5.5 helpers,
+# $10 spend cap per two-week cycle and $3 per run.
 #
 # MiniBench questions are published around the clock over about two days per cycle and each
 # stays open for only 3 hours, so this checks every 20 minutes (offset from the seasonal
@@ -74,12 +75,12 @@ jobs:
           MINIBENCH_CYCLE_CAP_USD: "10"
           MINIBENCH_RESERVE_USD: "0.5"
           MAX_SPEND_USD: "3" # extra per-run stop inside the cycle cap
-          CRITIC_ROUNDS: ${{ vars.CRITIC_ROUNDS }}
-          PREDICTIONS_PER_QUESTION: ${{ vars.PREDICTIONS_PER_QUESTION }}
           METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           ASKNEWS_CLIENT_ID: ${{ secrets.ASKNEWS_CLIENT_ID }}
           ASKNEWS_SECRET: ${{ secrets.ASKNEWS_SECRET }}
+          # Optional. Unset = no research. Set = one AskNews latest-news search per question.
+          ASKNEWS_API_KEY: ${{ secrets.ASKNEWS_API_KEY }}
           PERPLEXITY_API_KEY: ${{ secrets.PERPLEXITY_API_KEY }}
           EXA_API_KEY: ${{ secrets.EXA_API_KEY }}
       - name: Save spend ledger

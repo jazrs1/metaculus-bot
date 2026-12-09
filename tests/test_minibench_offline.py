@@ -15,7 +15,7 @@ SONNET, HAIKU = "anthropic/claude-sonnet-5-5", "anthropic/claude-haiku-5-5"
 def check_models():
     # MiniBench ignores FORECAST_MODELS / HELPER_MODEL, even if they name a Fable model.
     with patch.dict(os.environ, {"FORECAST_MODELS": "anthropic/claude-fable-5-2", "HELPER_MODEL": "anthropic/claude-fable-5-2",
-                                 "OPENROUTER_API_KEY": "x"}):
+                                 "OPENROUTER_API_KEY": "x", "CRITIC_ROUNDS": "2", "PREDICTIONS_PER_QUESTION": "5"}):
         bot = b.make_bot(False, "minibench")
         llms = bot._llms
         assert [llm.model for llm in bot._ensemble] == [SONNET], bot._ensemble
@@ -24,6 +24,9 @@ def check_models():
         assert GeneralLlm.to_model_name(llms["parser"]) == HAIKU, llms
         assert GeneralLlm.to_model_name(llms["summarizer"]) == HAIKU, llms
         b.assert_no_fable(bot)  # must not raise
+        # 3 forecasts per question, no critic, whatever the repo variables say
+        assert bot.predictions_per_research_report == 3 and bot.research_reports_per_question == 1
+        assert bot._ensemble[0].critic_rounds == 0
         # tournament mode still reads FORECAST_MODELS exactly as before
         assert [llm.model for llm in b.make_bot(False)._ensemble] == ["anthropic/claude-fable-5-2"]
     # the guard does fire on a Fable model
@@ -37,6 +40,52 @@ def check_models():
     with patch.dict(os.environ, {"EXA_API_KEY": "x"}):
         os.environ.pop("ASKNEWS_CLIENT_ID", None); os.environ.pop("ASKNEWS_API_KEY", None)
         assert b.minibench_helper_llms()["researcher"] == f"smart-searcher/{HAIKU}"
+
+
+ASKNEWS_KEYS = ("ASKNEWS_CLIENT_ID", "ASKNEWS_SECRET", "ASKNEWS_API_KEY", "EXA_API_KEY", "PERPLEXITY_API_KEY")
+
+
+def clean_search_env(**extra):
+    env = {k: v for k, v in os.environ.items() if k not in ASKNEWS_KEYS}
+    env.update(extra)
+    return patch.dict(os.environ, env, clear=True)
+
+
+class FakeNews:
+    """Stands in for asknews_sdk.AsyncAskNewsSDK and records every search."""
+    calls: list = []
+    fail = False
+
+    def __init__(self, **kwargs): self.news = self
+    async def __aenter__(self): return self
+    async def __aexit__(self, *exc): return False
+
+    async def search_news(self, **kwargs):
+        FakeNews.calls.append(kwargs)
+        if FakeNews.fail:
+            raise RuntimeError("asknews down")
+        return SimpleNamespace(as_dicts=[])
+
+
+async def check_asknews_research():
+    import asknews_sdk
+    q = make_question(7)
+    # no key (an unset GitHub secret arrives as an empty string): no research at all
+    with clean_search_env(ASKNEWS_API_KEY=""):
+        assert b.minibench_helper_llms()["researcher"] == "no_research"
+    with clean_search_env(ASKNEWS_API_KEY="k"), patch.object(asknews_sdk, "AsyncAskNewsSDK", FakeNews):
+        bot = b.make_bot(False, "minibench")
+        assert bot._llms["researcher"] == b.LATEST_NEWS_RESEARCHER
+        FakeNews.calls, FakeNews.fail = [], False
+        assert await bot.run_research(q) == ""
+        assert len(FakeNews.calls) == 1, FakeNews.calls  # exactly one search per question
+        assert FakeNews.calls[0]["strategy"] == "latest news", FakeNews.calls
+        FakeNews.calls, FakeNews.fail = [], True  # AskNews failing must not stop the forecast
+        assert await bot.run_research(q) == ""
+        assert len(FakeNews.calls) == 1
+        # tournament mode is untouched: it still uses the library preset
+    with clean_search_env(ASKNEWS_API_KEY="k", OPENROUTER_API_KEY="x"):
+        assert b.make_bot(False)._llms["researcher"] != b.LATEST_NEWS_RESEARCHER
 
 
 def check_ledger(tmp: Path):
@@ -89,6 +138,7 @@ def check_run_skips_when_cycle_spent(tmp: Path):
 with tempfile.TemporaryDirectory() as d:
     check_models()
     check_ledger(Path(d))
+    asyncio.run(check_asknews_research())
     asyncio.run(check_stops_at_cap())
     check_run_skips_when_cycle_spent(Path(d))
 print("ALL MINIBENCH OFFLINE CHECKS PASSED")

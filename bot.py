@@ -80,6 +80,12 @@ DEFAULT_MODELS = (
 )
 MINIBENCH_FORECAST_MODEL = "anthropic/claude-sonnet-5-5"
 MINIBENCH_HELPER_MODEL = "anthropic/claude-haiku-5-5"
+MINIBENCH_PREDICTIONS = 3  # forecasts per question in MiniBench mode
+MINIBENCH_CRITIC_ROUNDS = 0
+# One AskNews "latest news" search per question (1 call). The library's
+# "asknews/news-summaries" preset also runs a "news knowledge" archive search
+# (5 calls), so MiniBench mode uses this instead.
+LATEST_NEWS_RESEARCHER = "asknews/latest-news"
 DEFAULT_LEDGER_PATH = ".minibench_spend/ledger.json"
 METACULUS_API = "https://www.metaculus.com/api"
 # Every forecasting prompt in the template opens with this phrase. The critic
@@ -402,6 +408,18 @@ class EnsembleCriticBot(FallTemplateBot2026):
             super()._date_prompt_to_forecast(question, prompt)
         )
 
+    async def run_research(self, question: MetaculusQuestion) -> str:
+        if self._llms.get("researcher") != LATEST_NEWS_RESEARCHER:
+            return await super().run_research(question)
+        async with self._concurrency_limiter:
+            try:
+                research = await search_latest_news(question.question_text)
+            except Exception as error:  # research is optional: forecast without it
+                logger.warning(f"AskNews latest-news search failed, forecasting without research: {error}")
+                research = ""
+            logger.info(f"Found Research for URL {question.page_url}:\n{research}")
+            return research
+
     async def summarize_research(self, question: MetaculusQuestion, research: str) -> str:
         if not research or not research.strip():
             return ""  # nothing to summarize: no model call, no section in the comment
@@ -425,6 +443,31 @@ class EnsembleCriticBot(FallTemplateBot2026):
         if not research or not research.strip():
             return f"## Report {report_number} Research\n{NO_RESEARCH_TEXT}"
         return super()._format_main_research(report_number, predicted_research)
+
+
+async def search_latest_news(query: str) -> str:
+    """Exactly one AskNews search with the "latest news" strategy (1 call).
+    Never uses "news knowledge" or any other archive search (5 calls)."""
+    from asknews_sdk import AsyncAskNewsSDK
+    from forecasting_tools import AskNewsSearcher
+
+    searcher = AskNewsSearcher()  # reads the credentials, raises if none are set
+    async with AsyncAskNewsSDK(
+        client_id=searcher.client_id,
+        client_secret=searcher.client_secret,
+        api_key=searcher.api_key,
+        scopes={"news"},
+    ) as ask:
+        response = await ask.news.search_news(
+            query=query,
+            n_articles=6,
+            return_type="both",
+            strategy="latest news",
+        )
+    articles = response.as_dicts
+    if not articles:
+        return ""
+    return "Here are the latest relevant news articles:\n\n" + searcher._format_articles(articles)
 
 
 def helper_llms() -> dict:
@@ -468,7 +511,7 @@ def minibench_helper_llms() -> dict:
     (gpt-4o-mini, older Claude models, gpt-4o-search-preview)."""
     helper = GeneralLlm(model=MINIBENCH_HELPER_MODEL, temperature=0.3, timeout=120, allowed_tries=2)
     if (os.getenv("ASKNEWS_CLIENT_ID") and os.getenv("ASKNEWS_SECRET")) or os.getenv("ASKNEWS_API_KEY"):
-        researcher: str | GeneralLlm = "asknews/news-summaries"
+        researcher: str | GeneralLlm = LATEST_NEWS_RESEARCHER
     elif os.getenv("EXA_API_KEY"):
         researcher = f"smart-searcher/{MINIBENCH_HELPER_MODEL}"  # Haiku filters the search results
     elif os.getenv("PERPLEXITY_API_KEY"):
@@ -500,8 +543,13 @@ def make_bot(publish: bool, mode: str = "tournament") -> EnsembleCriticBot:
             if name.strip()
         ]
         extra_llms = helper_llms()
-    critic_rounds = int(_env("CRITIC_ROUNDS", "1"))
-    predictions = int(_env("PREDICTIONS_PER_QUESTION", "3"))
+    if mode == "minibench":
+        # Fixed for MiniBench, whatever the CRITIC_ROUNDS / PREDICTIONS_PER_QUESTION variables say.
+        critic_rounds = MINIBENCH_CRITIC_ROUNDS
+        predictions = MINIBENCH_PREDICTIONS
+    else:
+        critic_rounds = int(_env("CRITIC_ROUNDS", "1"))
+        predictions = int(_env("PREDICTIONS_PER_QUESTION", "3"))
     floor = float(_env("PROB_FLOOR", "0.03"))
     print(
         f"Models: {model_names} | critic rounds: {critic_rounds} | "
