@@ -80,8 +80,12 @@ async def check_asknews_research():
         assert await bot.run_research(q) == ""
         assert len(FakeNews.calls) == 1, FakeNews.calls  # exactly one search per question
         assert FakeNews.calls[0]["strategy"] == "latest news", FakeNews.calls
-        FakeNews.calls, FakeNews.fail = [], True  # AskNews failing must not stop the forecast
-        assert await bot.run_research(q) == ""
+        FakeNews.calls, FakeNews.fail = [], True  # a failed search skips the question
+        try:
+            await bot.run_research(q)
+            raise AssertionError("a failed AskNews search should raise SearchFailedError")
+        except b.SearchFailedError:
+            pass
         assert len(FakeNews.calls) == 1
         # tournament mode is untouched: it still uses the library preset
     with clean_search_env(ASKNEWS_API_KEY="k", OPENROUTER_API_KEY="x"):

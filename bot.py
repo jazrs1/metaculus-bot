@@ -86,6 +86,26 @@ MINIBENCH_CRITIC_ROUNDS = 0
 # "asknews/news-summaries" preset also runs a "news knowledge" archive search
 # (5 calls), so MiniBench mode uses this instead.
 LATEST_NEWS_RESEARCHER = "asknews/latest-news"
+
+
+class SearchFailedError(RuntimeError):
+    """MiniBench: the AskNews search failed, so the question is skipped."""
+
+
+def is_search_failure(item) -> bool:
+    """True if a report is an exception caused by SearchFailedError. The library wraps
+    question errors in ExceptionGroup / RuntimeError, so look through groups and causes."""
+    pending = [item]
+    while pending:
+        error = pending.pop()
+        if isinstance(error, SearchFailedError):
+            return True
+        if isinstance(error, BaseException):
+            pending.extend(getattr(error, "exceptions", ()))
+            if error.__cause__ is not None:
+                pending.append(error.__cause__)
+    return False
+
 DEFAULT_LEDGER_PATH = ".minibench_spend/ledger.json"
 METACULUS_API = "https://www.metaculus.com/api"
 # Every forecasting prompt in the template opens with this phrase. The critic
@@ -414,9 +434,16 @@ class EnsembleCriticBot(FallTemplateBot2026):
         async with self._concurrency_limiter:
             try:
                 research = await search_latest_news(question.question_text)
-            except Exception as error:  # research is optional: forecast without it
-                logger.warning(f"AskNews latest-news search failed, forecasting without research: {error}")
-                research = ""
+            except Exception as error:
+                # A key is configured, so a failed search (bad key, rate limit, no credits,
+                # network) skips the question instead of forecasting blind. Raising here
+                # stops the question before any forecast model call or post.
+                message = (
+                    f"AskNews latest-news search failed, skipping {question.page_url}: "
+                    f"{error.__class__.__name__}: {error}"
+                )
+                logger.error(message)
+                raise SearchFailedError(message) from error
             logger.info(f"Found Research for URL {question.page_url}:\n{research}")
             return research
 
@@ -644,12 +671,21 @@ async def forecast_minibench(
         report = results[0]
         reports.append(report)
         print(f"Question cost: ${cost_manager.current_usage - before:.4f} | {question.page_url}")
+        if is_search_failure(report):
+            logger.error(f"Skipped {question.page_url}: the AskNews search failed, so no forecast was made.")
         if is_cost_limit_error(report):
             message = "MiniBench spend cap reached during a question. Stopped forecasting."
             logger.warning(message)
             print(message)
             break
     return reports
+
+
+def minibench_exit_code(reports: list) -> int:
+    """1 if questions were attempted and every one was skipped by a failed search, else 0."""
+    if reports and all(is_search_failure(report) for report in reports):
+        return 1
+    return 0
 
 
 def run_minibench(bot: EnsembleCriticBot, client: MetaculusClient, args) -> list:
@@ -746,7 +782,10 @@ if __name__ == "__main__":
         reports = run_minibench(bot, client, args)
         bot.log_report_summary(reports)
         print_run_summary_banner(reports, will_publish=publish, tournament_url=None)
-        raise SystemExit(0)
+        exit_code = minibench_exit_code(reports)
+        if exit_code:
+            logger.error(f"All {len(reports)} MiniBench question(s) were skipped: every AskNews search failed.")
+        raise SystemExit(exit_code)
 
     reports: list = []
     if run_mode == "test_questions":
