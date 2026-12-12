@@ -32,9 +32,15 @@ jobs:
     if: github.event_name == 'workflow_dispatch' || vars.MINIBENCH_LIVE == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    # contents: write is only for the last step, which force-pushes status.json to the
+    # "status" branch. The token is not left in the checkout, so the bot step can't push.
+    permissions:
+      contents: write
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -56,6 +62,7 @@ jobs:
       - name: Note ledger state before the run
         run: echo "LEDGER_HASH_BEFORE=${{ hashFiles('.minibench_spend/ledger.json') }}" >> "$GITHUB_ENV"
       - name: Run bot on MiniBench
+        id: bot
         run: |
           ARGS="--mode minibench"
           if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$PUBLISH_INPUT" != "true" ]; then
@@ -74,6 +81,7 @@ jobs:
           MAX_QUESTIONS: ${{ inputs.max_questions }}
           MINIBENCH_CYCLE_CAP_USD: "10"
           MINIBENCH_RESERVE_USD: "0.5"
+          MINIBENCH_SUMMARY_PATH: ${{ runner.temp }}/minibench_summary.json # numbers only, for status.json
           MAX_SPEND_USD: "3" # extra per-run stop inside the cycle cap
           METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -89,3 +97,56 @@ jobs:
         with:
           path: .minibench_spend
           key: minibench-spend-${{ github.run_id }}
+      # status.json for a personal dashboard: numbers only (no question text, forecasts or
+      # keys). It is the only file and the only commit on the orphan "status" branch; each run
+      # force-pushes a new parentless commit there, so main's history is untouched. Runs last,
+      # after publishing, even when the bot failed. A failure here never fails the run.
+      - name: Publish status.json to the status branch
+        if: always()
+        continue-on-error: true
+        env:
+          BOT_OUTCOME: ${{ steps.bot.outcome }}
+          EVENT_NAME: ${{ github.event_name }}
+          PUBLISH_INPUT: ${{ inputs.publish }}
+          MINIBENCH_LIVE: ${{ vars.MINIBENCH_LIVE }}
+          SUMMARY: ${{ runner.temp }}/minibench_summary.json
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          result=failure
+          if [ "$BOT_OUTCOME" = "success" ]; then result=success; fi
+          dry_run=false
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$PUBLISH_INPUT" != "true" ]; then dry_run=true; fi
+          live=false
+          if [ "$MINIBENCH_LIVE" = "true" ]; then live=true; fi
+          # One number from the bot's summary, or null if the bot didn't get far enough to write it.
+          num() {
+            jq -r --arg k "$1" '.[$k] | if type == "number" then tostring else "null" end' "$SUMMARY" 2>/dev/null || echo null
+          }
+          cap=$(num cycle_cap_usd)
+          if [ "$cap" = "null" ]; then cap=10; fi
+          dir=$(mktemp -d)
+          cd "$dir"
+          jq -n \
+            --arg last_run_utc "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --arg result "$result" \
+            --argjson questions_forecast "$(num questions_forecast)" \
+            --argjson questions_skipped "$(num questions_skipped)" \
+            --argjson questions_open "$(num questions_open)" \
+            --argjson cycle_spend_usd "$(num cycle_spend_usd)" \
+            --argjson cycle_cap_usd "$cap" \
+            --argjson minibench_live "$live" \
+            --argjson dry_run "$dry_run" \
+            --arg run_url "$RUN_URL" \
+            '{last_run_utc: $last_run_utc, result: $result, questions_forecast: $questions_forecast,
+              questions_skipped: $questions_skipped, questions_open: $questions_open,
+              cycle_spend_usd: $cycle_spend_usd, cycle_cap_usd: $cycle_cap_usd,
+              minibench_live: $minibench_live, dry_run: $dry_run, run_url: $run_url}' > status.json
+          cat status.json
+          git init -q -b status
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add status.json
+          git commit -q -m "MiniBench status from run $GITHUB_RUN_ID"
+          git push -q --force "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:refs/heads/status

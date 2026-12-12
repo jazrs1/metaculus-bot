@@ -650,6 +650,32 @@ def is_cost_limit_error(item) -> bool:
     return isinstance(item, BaseException) and "exceeding the hard limit" in str(item)
 
 
+# Question counts from the latest MiniBench run, kept only for the run summary below.
+_run_counts: dict = {}
+
+
+def write_run_summary(reports: list, cycle_spend: float, cap: float) -> None:
+    """Write a few numbers about this run to MINIBENCH_SUMMARY_PATH (if set) for the
+    workflow's status.json. Never raises: a failure here must not affect the run."""
+    path = os.getenv("MINIBENCH_SUMMARY_PATH")
+    if not path:
+        return
+    try:
+        forecast = sum(1 for report in reports if not isinstance(report, BaseException))
+        selected = _run_counts.get("selected")
+        summary = {
+            "questions_open": _run_counts.get("open"),
+            "questions_forecast": forecast,
+            "questions_skipped": max(selected - forecast, 0) if selected is not None else None,
+            "cycle_spend_usd": round(float(cycle_spend), 4),
+            "cycle_cap_usd": float(cap),
+        }
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        Path(path).write_text(json.dumps(summary), encoding="utf-8")
+    except Exception as error:  # noqa: BLE001
+        logger.warning(f"Could not write the MiniBench run summary: {error}")
+
+
 async def forecast_minibench(
     bot: EnsembleCriticBot,
     client: MetaculusClient,
@@ -660,14 +686,17 @@ async def forecast_minibench(
     post_ids: list[int] | None,
 ) -> list:
     """Forecast one question at a time, stopping before the budget runs out."""
+    _run_counts.clear()
     if post_ids:
         questions = [client.get_question_by_post_id(pid) for pid in post_ids]
     else:
         questions = client.get_all_open_questions_from_tournament(tournament_id)
+        _run_counts["open"] = len(questions)
         if bot.skip_previously_forecasted_questions:
             questions = [q for q in questions if not q.already_forecasted]
     if max_questions is not None:
         questions = questions[:max_questions]
+    _run_counts["selected"] = len(questions)
     print(f"MiniBench questions to forecast this run: {len(questions)}")
 
     reports: list = []
@@ -732,6 +761,8 @@ def run_minibench(bot: EnsembleCriticBot, client: MetaculusClient, args) -> list
         )
         logger.warning(message)
         print(message)
+        _run_counts.clear()
+        write_run_summary([], spent, cap)
         return []
 
     max_spend = float(_env("MAX_SPEND_USD", "0"))
@@ -749,6 +780,7 @@ def run_minibench(bot: EnsembleCriticBot, client: MetaculusClient, args) -> list
             used = cost_manager.current_usage
             total = record_spend(ledger_path, cycle_id, cycle_name, used) if used > 0 else spent
             print(f"Model spend this run: ${used:.4f} | cycle total ${total:.4f} of ${cap:.2f}")
+            write_run_summary(reports, total, cap)
     if reports and cost_manager.current_usage == 0:
         logger.warning(
             "Forecasts were made but the tracked cost is $0: cost tracking is not working, "
