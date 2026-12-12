@@ -20,23 +20,37 @@ class FakeClient:
     def get_all_open_questions_from_tournament(self, tid):
         return list(self.questions)
 
+    def get_question_by_post_id(self, pid):
+        return self.questions[pid - 1]
 
-FIELDS = {"questions_open", "questions_forecast", "questions_skipped", "cycle_spend_usd", "cycle_cap_usd"}
+
+FIELDS = {"questions_open", "questions_forecast", "questions_skipped", "questions_remaining",
+          "cycle_spend_usd", "cycle_cap_usd"}
 
 
-def run_with_summary(tmp: Path, spent_before: float, fake_forecast, n_questions=4, max_questions=None):
+def run_with_summary(tmp: Path, spent_before: float, fake_forecast, n_questions=4, max_questions=None,
+                     post_ids=None, crash=None):
     ledger, summary = tmp / "ledger.json", tmp / "summary.json"
     if spent_before:
         b.record_spend(ledger, 1, "MiniBench", spent_before)
     bot = b.make_bot(False, "minibench")
     client = FakeClient(n_questions)
     client.questions[0].already_forecasted = True  # open, but done in an earlier run
-    args = SimpleNamespace(max_questions=max_questions, post_ids=None)
+    args = SimpleNamespace(max_questions=max_questions, post_ids=post_ids)
     env = {"MINIBENCH_SPEND_LEDGER": str(ledger), "MINIBENCH_SUMMARY_PATH": str(summary),
            "MINIBENCH_CYCLE_CAP_USD": "10", "MAX_SPEND_USD": "3"}
     with patch.dict(os.environ, env), patch.object(b, "resolve_minibench_cycle", lambda: (1, "MiniBench")), \
          patch.object(bot, "forecast_questions", fake_forecast):
-        reports = b.run_minibench(bot, client, args)
+        if post_ids:
+            bot.skip_previously_forecasted_questions = False  # as bot.py does for --post-ids
+        if crash:
+            try:
+                b.run_minibench(bot, client, args)
+                raise AssertionError("the run should have crashed")
+            except crash:
+                reports = None
+        else:
+            reports = b.run_minibench(bot, client, args)
     return reports, json.loads(summary.read_text(encoding="utf-8"))
 
 
@@ -53,13 +67,35 @@ def check_counts_and_spend():
     assert len(reports) == 3  # questions 2, 3, 4 (1 was already forecast)
     assert set(s) == FIELDS, s  # numbers only, nothing else
     assert s["questions_open"] == 4 and s["questions_forecast"] == 2 and s["questions_skipped"] == 1, s
+    assert s["questions_remaining"] == 1, s  # question 3 still has no forecast
     assert s["cycle_spend_usd"] == 2.75 and s["cycle_cap_usd"] == 10.0, s
 
 
-def check_max_questions_counts_as_skipped():
+def check_max_questions_not_counted_as_skipped():
+    # questions left out by --max-questions are not "skipped", but they are still remaining
     with tempfile.TemporaryDirectory() as tmp:
         _, s = run_with_summary(Path(tmp), 0, forecast_ok_except_3, max_questions=1)
     assert s["questions_open"] == 4 and s["questions_forecast"] == 1 and s["questions_skipped"] == 0, s
+    assert s["questions_remaining"] == 2, s  # questions 3 and 4
+
+
+def check_crash_keeps_finished_forecasts():
+    async def crash_on_4(questions, return_exceptions=False):
+        MonetaryCostManager.increase_current_usage_in_parent_managers(0.25)
+        if questions[0].id_of_post == 4:
+            raise RuntimeError("boom")
+        return [f"report {questions[0].id_of_post}"]
+    with tempfile.TemporaryDirectory() as tmp:
+        _, s = run_with_summary(Path(tmp), 0, crash_on_4, n_questions=5, crash=RuntimeError)
+    assert s["questions_forecast"] == 2, s  # questions 2 and 3 finished before the crash
+    assert s["questions_skipped"] == 2 and s["questions_remaining"] == 2, s  # questions 4 and 5
+    assert s["cycle_spend_usd"] == 0.75, s  # the crashed question's spend is still recorded
+
+
+def check_post_ids_remaining_unknown():
+    with tempfile.TemporaryDirectory() as tmp:
+        _, s = run_with_summary(Path(tmp), 0, forecast_ok_except_3, post_ids=[2])
+    assert s["questions_forecast"] == 1 and s["questions_open"] is None and s["questions_remaining"] is None, s
 
 
 def check_cycle_cap_reached():
@@ -69,7 +105,7 @@ def check_cycle_cap_reached():
         reports, s = run_with_summary(Path(tmp), 9.8, must_not_forecast)
     assert reports == []
     assert s == {"questions_open": None, "questions_forecast": 0, "questions_skipped": None,
-                 "cycle_spend_usd": 9.8, "cycle_cap_usd": 10.0}, s
+                 "questions_remaining": None, "cycle_spend_usd": 9.8, "cycle_cap_usd": 10.0}, s
 
 
 def check_no_path_writes_nothing_and_never_raises():
@@ -85,7 +121,9 @@ def check_no_path_writes_nothing_and_never_raises():
 
 if __name__ == "__main__":
     check_counts_and_spend()
-    check_max_questions_counts_as_skipped()
+    check_max_questions_not_counted_as_skipped()
+    check_crash_keeps_finished_forecasts()
+    check_post_ids_remaining_unknown()
     check_cycle_cap_reached()
     check_no_path_writes_nothing_and_never_raises()
     print("MiniBench summary checks passed")

@@ -651,6 +651,7 @@ def is_cost_limit_error(item) -> bool:
 
 
 # Question counts from the latest MiniBench run, kept only for the run summary below.
+# Filled in as the run goes, so a run that crashes partway still reports what it finished.
 _run_counts: dict = {}
 
 
@@ -661,12 +662,17 @@ def write_run_summary(reports: list, cycle_spend: float, cap: float) -> None:
     if not path:
         return
     try:
-        forecast = sum(1 for report in reports if not isinstance(report, BaseException))
+        if "forecast" in _run_counts:
+            forecast = _run_counts["forecast"]
+        else:
+            forecast = sum(1 for report in reports if not isinstance(report, BaseException))
         selected = _run_counts.get("selected")
+        pending = _run_counts.get("pending")  # open with no forecast from the bot before this run
         summary = {
             "questions_open": _run_counts.get("open"),
             "questions_forecast": forecast,
             "questions_skipped": max(selected - forecast, 0) if selected is not None else None,
+            "questions_remaining": max(pending - forecast, 0) if pending is not None else None,
             "cycle_spend_usd": round(float(cycle_spend), 4),
             "cycle_cap_usd": float(cap),
         }
@@ -692,11 +698,13 @@ async def forecast_minibench(
     else:
         questions = client.get_all_open_questions_from_tournament(tournament_id)
         _run_counts["open"] = len(questions)
+        _run_counts["pending"] = sum(1 for q in questions if not q.already_forecasted)
         if bot.skip_previously_forecasted_questions:
             questions = [q for q in questions if not q.already_forecasted]
     if max_questions is not None:
         questions = questions[:max_questions]
     _run_counts["selected"] = len(questions)
+    _run_counts["forecast"] = 0
     print(f"MiniBench questions to forecast this run: {len(questions)}")
 
     reports: list = []
@@ -715,6 +723,8 @@ async def forecast_minibench(
             continue
         report = results[0]
         reports.append(report)
+        if not isinstance(report, BaseException):
+            _run_counts["forecast"] += 1
         print(f"Question cost: ${cost_manager.current_usage - before:.4f} | {question.page_url}")
         if is_search_failure(report):
             logger.error(f"Skipped {question.page_url}: the AskNews search failed, so no forecast was made.")

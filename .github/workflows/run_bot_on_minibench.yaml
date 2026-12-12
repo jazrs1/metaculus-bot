@@ -134,6 +134,7 @@ jobs:
             --argjson questions_forecast "$(num questions_forecast)" \
             --argjson questions_skipped "$(num questions_skipped)" \
             --argjson questions_open "$(num questions_open)" \
+            --argjson questions_remaining "$(num questions_remaining)" \
             --argjson cycle_spend_usd "$(num cycle_spend_usd)" \
             --argjson cycle_cap_usd "$cap" \
             --argjson minibench_live "$live" \
@@ -141,6 +142,7 @@ jobs:
             --arg run_url "$RUN_URL" \
             '{last_run_utc: $last_run_utc, result: $result, questions_forecast: $questions_forecast,
               questions_skipped: $questions_skipped, questions_open: $questions_open,
+              questions_remaining: $questions_remaining,
               cycle_spend_usd: $cycle_spend_usd, cycle_cap_usd: $cycle_cap_usd,
               minibench_live: $minibench_live, dry_run: $dry_run, run_url: $run_url}' > status.json
           cat status.json
