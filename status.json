@@ -1,0 +1,13 @@
+{
+  "last_run_utc": "2026-12-12T17:10:25Z",
+  "result": "success",
+  "questions_forecast": 0,
+  "questions_skipped": 0,
+  "questions_open": 0,
+  "questions_remaining": 0,
+  "cycle_spend_usd": 0.0,
+  "cycle_cap_usd": 10.0,
+  "minibench_live": true,
+  "dry_run": true,
+  "run_url": "https://github.com/jazrs1/metaculus-bot/actions/runs/49002013705"
+}
