@@ -26,6 +26,9 @@ Built on the official [Metaculus template](https://github.com/Metaculus/metac-bo
 | `CRITIC_ROUNDS` | `1` | `0` turns the critic off (about a third of the cost) |
 | `PREDICTIONS_PER_QUESTION` | `3` | forecasts per question |
 
+MiniBench mode ignores the three model settings above. Its own switch is `MINIBENCH_EXTRA_RESEARCH` (default on): a second
+AskNews search, the pages linked in the question, and US government weather data. Set it to `false` for one plain news search.
+
 Cost per question is roughly (1 research call) + PREDICTIONS × (1 + 2 × CRITIC_ROUNDS) model calls + small parsing calls.
 To stretch a small credit grant: set `CRITIC_ROUNDS=0` or swap the first model for `openrouter/anthropic/claude-sonnet-5.5`.
 

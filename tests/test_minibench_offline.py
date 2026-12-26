@@ -82,12 +82,18 @@ async def check_asknews_research():
     # no key (an unset GitHub secret arrives as an empty string): no research at all
     with clean_search_env(ASKNEWS_API_KEY=""):
         assert b.minibench_helper_llms()["researcher"] == "no_research"
-    with clean_search_env(ASKNEWS_API_KEY="k"), patch.object(asknews_sdk, "AsyncAskNewsSDK", FakeNews):
+    async def no_model(*args, **kwargs):
+        raise RuntimeError("no model calls offline")
+
+    with clean_search_env(ASKNEWS_API_KEY="k"), patch.object(asknews_sdk, "AsyncAskNewsSDK", FakeNews), \
+         patch.object(b.GeneralLlm, "invoke", no_model):
         bot = b.make_bot(False, "minibench")
         assert bot._llms["researcher"] == b.LATEST_NEWS_RESEARCHER
         FakeNews.calls, FakeNews.fail = [], False
         assert await bot.run_research(q) == ""
-        assert len(FakeNews.calls) == 1, FakeNews.calls  # exactly one search per question
+        # the plan model can't run offline, so this is the fallback: one search, question text
+        assert len(FakeNews.calls) == 1, FakeNews.calls
+        assert FakeNews.calls[0]["query"] == q.question_text, FakeNews.calls
         assert FakeNews.calls[0]["strategy"] == "latest news", FakeNews.calls
         FakeNews.calls, FakeNews.fail = [], True  # a failed search skips the question
         try:

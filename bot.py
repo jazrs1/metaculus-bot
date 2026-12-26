@@ -32,6 +32,8 @@ summarizing and search filtering. It also keeps a spend cap per two-week MiniBen
     MINIBENCH_CYCLE_CAP_USD   total model spend allowed per MiniBench cycle, default 10
     MINIBENCH_RESERVE_USD     stop starting new questions once less than this is left, default 0.5
     MINIBENCH_SPEND_LEDGER    JSON file that carries the cycle's spend between runs
+    MINIBENCH_EXTRA_RESEARCH  "false" goes back to one news search with the raw question text;
+                              otherwise see minibench_research.py, default "true"
 """
 
 import argparse
@@ -69,6 +71,7 @@ from bot_helpers import (  # noqa: E402
     print_startup_banner,
 )
 import main  # noqa: E402
+import minibench_research  # noqa: E402
 from main import FallTemplateBot2026  # noqa: E402
 
 logger = logging.getLogger(__name__)
@@ -82,10 +85,11 @@ MINIBENCH_FORECAST_MODEL = "anthropic/claude-sonnet-5-5"
 MINIBENCH_HELPER_MODEL = "anthropic/claude-haiku-5-5"
 MINIBENCH_PREDICTIONS = 3  # forecasts per question in MiniBench mode
 MINIBENCH_CRITIC_ROUNDS = 0
-# One AskNews "latest news" search per question (1 call). The library's
-# "asknews/news-summaries" preset also runs a "news knowledge" archive search
+# AskNews "latest news" searches only (1 call each, at most two per question). The
+# library's "asknews/news-summaries" preset also runs a "news knowledge" archive search
 # (5 calls), so MiniBench mode uses this instead.
 LATEST_NEWS_RESEARCHER = "asknews/latest-news"
+ARTICLES_PER_SEARCH = (6, 4)  # first search, second search
 RATE_LIMIT_WAIT_SECONDS = 10  # wait after an AskNews HTTP 429 before retrying
 RATE_LIMIT_RETRIES = 2  # retries after the first 429; then the question is skipped
 
@@ -434,8 +438,15 @@ class EnsembleCriticBot(FallTemplateBot2026):
         if self._llms.get("researcher") != LATEST_NEWS_RESEARCHER:
             return await super().run_research(question)
         async with self._concurrency_limiter:
+            extra = _env("MINIBENCH_EXTRA_RESEARCH", "true").lower() != "false"
+            if extra:
+                plan = await minibench_research.plan_research(question, self.get_llm("parser", "llm"))
+                queries = plan.queries
+                logger.info(f"Research plan for {question.page_url}: {plan}")
+            else:
+                queries = [question.question_text]
             try:
-                research = await search_latest_news(question.question_text)
+                research = await search_latest_news(queries)
             except Exception as error:
                 # A key is configured, so a failed search (bad key, rate limit, no credits,
                 # network) skips the question instead of forecasting blind. Raising here
@@ -446,6 +457,9 @@ class EnsembleCriticBot(FallTemplateBot2026):
                 )
                 logger.error(message)
                 raise SearchFailedError(message) from error
+            if extra:
+                found = await minibench_research.extra_research(question, plan)
+                research = "\n\n".join(part for part in (found, research) if part)
             logger.info(f"Found Research for URL {question.page_url}:\n{research}")
             return research
 
@@ -471,46 +485,62 @@ class EnsembleCriticBot(FallTemplateBot2026):
         research = predicted_research.research_report
         if not research or not research.strip():
             return f"## Report {report_number} Research\n{NO_RESEARCH_TEXT}"
-        return super()._format_main_research(report_number, predicted_research)
+        text = super()._format_main_research(report_number, predicted_research)
+        return minibench_research.hide_page_text(text)
 
 
-async def search_latest_news(query: str) -> str:
-    """One AskNews search with the "latest news" strategy (1 call), never "news knowledge"
+async def search_latest_news(queries: list[str]) -> str:
+    """AskNews searches with the "latest news" strategy (1 call each), never "news knowledge"
     or any other archive search (5 calls). On an HTTP 429 (rate or concurrency limit) it
-    waits RATE_LIMIT_WAIT_SECONDS and retries, at most RATE_LIMIT_RETRIES times, then
-    raises so the question is skipped. Any other error raises at once."""
+    waits RATE_LIMIT_WAIT_SECONDS and retries, at most RATE_LIMIT_RETRIES times per search.
+    If the first search still fails it raises, so the question is skipped. A failed second
+    search is only logged: the first one already found what it could."""
     from asknews_sdk import AsyncAskNewsSDK
     from asknews_sdk.errors import ConcurrencyLimitExceededError, RateLimitExceededError
     from forecasting_tools import AskNewsSearcher
 
     searcher = AskNewsSearcher()  # reads the credentials, raises if none are set
+    articles: dict = {}  # by address, so an article found twice is listed once
     async with AsyncAskNewsSDK(
         client_id=searcher.client_id,
         client_secret=searcher.client_secret,
         api_key=searcher.api_key,
         scopes={"news"},
     ) as ask:
-        for attempt in range(RATE_LIMIT_RETRIES + 1):
+
+        async def search(query: str, n_articles: int) -> list:
+            for attempt in range(RATE_LIMIT_RETRIES + 1):
+                try:
+                    response = await ask.news.search_news(
+                        query=query,
+                        n_articles=n_articles,
+                        return_type="both",
+                        strategy="latest news",
+                    )
+                    return response.as_dicts or []
+                except (RateLimitExceededError, ConcurrencyLimitExceededError) as error:
+                    if attempt == RATE_LIMIT_RETRIES:
+                        raise
+                    logger.warning(
+                        f"AskNews rate limit ({error}); retry {attempt + 1} of {RATE_LIMIT_RETRIES} "
+                        f"in {RATE_LIMIT_WAIT_SECONDS}s"
+                    )
+                    await asyncio.sleep(RATE_LIMIT_WAIT_SECONDS)
+            return []
+
+        for index, (query, n_articles) in enumerate(zip(queries, ARTICLES_PER_SEARCH)):
             try:
-                response = await ask.news.search_news(
-                    query=query,
-                    n_articles=6,
-                    return_type="both",
-                    strategy="latest news",
-                )
-                break
-            except (RateLimitExceededError, ConcurrencyLimitExceededError) as error:
-                if attempt == RATE_LIMIT_RETRIES:
+                for article in await search(query, n_articles):
+                    articles.setdefault(str(article.article_url), article)
+            except Exception as error:
+                if index == 0:
                     raise
-                logger.warning(
-                    f"AskNews rate limit ({error}); retry {attempt + 1} of {RATE_LIMIT_RETRIES} "
-                    f"in {RATE_LIMIT_WAIT_SECONDS}s"
-                )
-                await asyncio.sleep(RATE_LIMIT_WAIT_SECONDS)
-    articles = response.as_dicts
+                logger.warning(f"Second AskNews search failed, using the first only: {error}")
     if not articles:
         return ""
-    return "Here are the latest relevant news articles:\n\n" + searcher._format_articles(articles)
+    return "Here are the latest relevant news articles:\n\n" + searcher._format_articles(
+        list(articles.values())
+    )
 
 
 def helper_llms() -> dict:

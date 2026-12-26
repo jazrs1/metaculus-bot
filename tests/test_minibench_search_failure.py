@@ -86,6 +86,7 @@ async def check_rate_limit_retries():
 
     with patch.dict(os.environ, env, clear=True), \
          patch.object(asknews_sdk, "AsyncAskNewsSDK", RateLimitedNews), \
+         patch.object(b.GeneralLlm, "invoke", model_call_forbidden), \
          patch.object(b.asyncio, "sleep", fake_sleep):
         bot = b.make_bot(False, "minibench")
         # one 429, then success: research comes back, one 10 s wait
