@@ -122,6 +122,26 @@ async def check_pages():
     assert "8.94" not in public and "https://river.example/level" in public
 
 
+def check_page_text():
+    import json
+    # a rankings file: every number keeps its model name, on one line, even when cut to size
+    rows = [{"date": "2026-12-25", "model": f"org{i}/model-{i}", "usage": {"total_tokens": 1000 - i}} for i in range(200)]
+    for indent in (None, 2):
+        text = r.page_to_text("application/json", json.dumps({"data": rows}, indent=indent))
+        assert "model: org0/model-0; usage.total_tokens: 1000" in text, text[:300]
+    flat = r.page_to_text("application/json", json.dumps({"data": [{"model": f"org{i}/m", "total_tokens": i} for i in range(200)]}))
+    excerpt = r.pick_excerpt(flat, "How many organizations are in the top 5 by tokens?")
+    lines = [line for line in excerpt.splitlines() if line != "[...]"]
+    assert len(lines) > 40 and all("model: org" in line and "total_tokens: " in line for line in lines), excerpt[:300]
+    assert r.page_to_text("application/json", '{"cut off": [1, 2') == '{"cut off": [1, 2'
+    # a menu that asks for JavaScript is dropped; a real page with the same notice is kept
+    menu = "\n".join(["Binghamton", "Forecast", "Radar 2026", "Please turn on JavaScript to use this page."] + ["Menu item"] * 40)
+    title = "Will Binghamton, NY, report at least 1 inch of snow on the ground?"
+    assert r.is_empty_shell(menu, title)
+    assert not r.is_empty_shell(menu + "\nBinghamton snow depth 4", title)
+    assert not r.is_empty_shell(menu.replace("Please turn on JavaScript to use this page.", ""), title)
+
+
 async def check_private_addresses():
     for url in ("http://127.0.0.1/", "http://10.0.0.5/", "http://[::1]/", "ftp://a.example/", "https://a.example:8080/", "https://u:p@a.example/"):
         with fake_web()[1]:
@@ -198,6 +218,7 @@ async def check_bot():
 
 check_plan()
 check_links()
+check_page_text()
 asyncio.run(check_pages())
 asyncio.run(check_private_addresses())
 asyncio.run(check_weather())

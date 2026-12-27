@@ -283,12 +283,40 @@ class _TextExtractor(HTMLParser):
             self.parts.append(re.sub(r"\s+", " ", data))
 
 
+def _json_lines(value, path: str = "") -> list[str]:
+    """One line per record, so an excerpt never separates a number from its name."""
+    if isinstance(value, dict):
+        flat = {}
+        for key, item in value.items():  # {"usage": {"tokens": 5}} belongs on its parent's line
+            if isinstance(item, dict) and not any(isinstance(v, (dict, list)) for v in item.values()):
+                flat.update({f"{key}.{inner}": v for inner, v in item.items()})
+            else:
+                flat[key] = item
+        value = flat
+        nested = {k: v for k, v in value.items() if isinstance(v, (dict, list))}
+        plain = "; ".join(f"{k}: {v}" for k, v in value.items() if k not in nested)
+        lines = [f"{path}: {plain}" if path else plain] if plain else []
+        for key, item in nested.items():
+            lines += _json_lines(item, str(key))
+        return lines
+    if isinstance(value, list):
+        if any(isinstance(item, (dict, list)) for item in value):
+            return [line for item in value for line in _json_lines(item, path)]
+        value = ", ".join(str(item) for item in value)
+    return [f"{path}: {value}" if path else str(value)]
+
+
 def page_to_text(kind: str, body: str) -> str:
     if kind in ("text/html", "application/xhtml+xml") or (not kind and "<html" in body[:2000].lower()):
         extractor = _TextExtractor()
         extractor.feed(body)
         extractor.close()
         body = "".join(extractor.parts)
+    elif kind.endswith("json"):
+        try:
+            body = "\n".join(_json_lines(json.loads(body)))
+        except (ValueError, RecursionError):
+            pass  # cut off or malformed: read it as plain text
     elif not (kind.startswith("text/") or kind.endswith("json") or kind.endswith("xml")):
         raise FetchError(f"cannot read {kind or 'this file type'}")
     lines = (re.sub(r"[ \t\xa0]+", " ", line).strip(" |") for line in body.splitlines())
@@ -302,11 +330,15 @@ _COMMON_WORDS = set(
 )
 
 
-def pick_excerpt(text: str, question_text: str, limit: int = PAGE_CHARS) -> str:
-    """The parts of a long page that share words with the question, in page order."""
-    if len(text) <= limit:
-        return text
-    lines = [line[:400] for line in text.splitlines()]
+_NEEDS_SCRIPTS = re.compile(
+    r"(enable|turn on|activate|requires?|allow|without|need)\W+(?:\w+\W+){0,3}javascript"
+    r"|javascript\W+(?:\w+\W+){0,4}(disabled|required|enabled|turned off)",
+    re.IGNORECASE,
+)
+
+
+def score_lines(lines: list[str], question_text: str) -> list[float]:
+    """How many question words each line shares, with a small bonus for lines with a number."""
     words = {
         word for word in re.findall(r"[^\W_]{3,}", question_text.lower()) if word not in _COMMON_WORDS
     }
@@ -315,6 +347,23 @@ def pick_excerpt(text: str, question_text: str, limit: int = PAGE_CHARS) -> str:
         lowered = line.lower()
         hits = sum(1 for word in words if word in lowered)
         scores.append(hits + (0.5 if hits and re.search(r"\d", line) else 0))
+    return scores
+
+
+def is_empty_shell(text: str, question_text: str) -> bool:
+    """A page that says it needs JavaScript and has no line that looks like an answer: at
+    least two question words together with a number. Its menus would only cost tokens."""
+    return bool(_NEEDS_SCRIPTS.search(text)) and not any(
+        score >= 2 and score % 1 for score in score_lines(text.splitlines(), question_text)
+    )
+
+
+def pick_excerpt(text: str, question_text: str, limit: int = PAGE_CHARS) -> str:
+    """The parts of a long page that share words with the question, in page order."""
+    if len(text) <= limit:
+        return text
+    lines = [line[:400] for line in text.splitlines()]
+    scores = score_lines(lines, question_text)
     chosen: set[int] = set()
     used = 0
     for index in sorted(range(len(lines)), key=lambda i: (-scores[i], i)):
@@ -342,7 +391,7 @@ async def _read_page(client: httpx.AsyncClient, url: str, question_text: str) ->
         if status != 200:
             raise FetchError(f"HTTP {status}")
         text = page_to_text(kind, body)
-        if len(text) < MIN_PAGE_CHARS:
+        if len(text) < MIN_PAGE_CHARS or is_empty_shell(text, question_text):
             raise FetchError("no readable text (probably built by scripts)")
         excerpt = pick_excerpt(text, question_text)
         # Page text must not be able to close its own block.
