@@ -382,9 +382,11 @@ class EnsembleCriticBot(FallTemplateBot2026):
         *args,
         ensemble: list[CriticLlm],
         probability_floor: float = 0.03,
+        accept_decided_forecasts: bool = False,
         **kwargs,
     ) -> None:
         super().__init__(*args, **kwargs)
+        self._accept_decided_forecasts = accept_decided_forecasts
         self._ensemble = ensemble
         self._next_model = 0
         self._probability_floor = probability_floor
@@ -395,6 +397,19 @@ class EnsembleCriticBot(FallTemplateBot2026):
             self._next_model += 1
             return llm
         return super().get_llm(purpose, guarantee_type)
+
+    def _create_resolved_question_parsing_message(self) -> str:
+        """The template tells the parser to drop a forecast whose text treats the question as
+        decided. MiniBench research can find the published answer while a question is still
+        open, and then that rule would throw away the best forecasts."""
+        if not self._accept_decided_forecasts:
+            return super()._create_resolved_question_parsing_message()
+        return (
+            "- The text may say that the outcome is already known, published or decided. That is fine: "
+            "still return the final forecast exactly as the text gives it. Only if the text gives no "
+            "final forecast, indicate that the answer is not explicitly given in the text, and do not "
+            "make one up from the known outcome.\n"
+        )
 
     async def _binary_prompt_to_forecast(
         self, question: BinaryQuestion, prompt: str
@@ -638,6 +653,7 @@ def make_bot(publish: bool, mode: str = "tournament") -> EnsembleCriticBot:
         folder_to_save_reports_to=None,
         skip_previously_forecasted_questions=True,
         extra_metadata_in_explanation=True,
+        accept_decided_forecasts=mode == "minibench",
         llms={"default": model_names[0], **extra_llms},
     )
 

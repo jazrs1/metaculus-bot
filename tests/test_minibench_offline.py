@@ -142,6 +142,31 @@ async def check_stops_at_cap():
     assert reports == ["report 1", "report 2"]
 
 
+async def check_decided_forecasts_are_kept():
+    """A forecast that calls the outcome "already known" must still be parsed in MiniBench mode,
+    because research can find the published answer while a question is open."""
+    import main
+    sent = []
+
+    async def fake_structure_output(*args, additional_instructions="", **kwargs):
+        sent.append(additional_instructions)
+        return SimpleNamespace(prediction_in_decimal=0.9)
+
+    async def fake_invoke(*args, **kwargs):
+        return "The outcome is already known.\n\nProbability: 90%"
+
+    with patch.dict(os.environ, {"FORECAST_MODELS": SONNET, "CRITIC_ROUNDS": "0"}), \
+         patch.object(main, "structure_output", fake_structure_output), \
+         patch.object(b.CriticLlm, "invoke", fake_invoke):
+        for mode in ("minibench", "tournament"):
+            result = await b.make_bot(False, mode)._binary_prompt_to_forecast(make_question(1), "prompt")
+            assert result.prediction_value == 0.9
+    minibench, tournament = sent
+    assert "still return the final forecast" in minibench and "DO NOT return" not in minibench, minibench
+    # tournament mode keeps the template's rule
+    assert "DO NOT return a parsed output" in tournament, tournament
+
+
 def check_run_skips_when_cycle_spent(tmp: Path):
     ledger = tmp / "spent.json"
     b.record_spend(ledger, 33204, "MiniBench", 9.8)
@@ -159,5 +184,6 @@ with tempfile.TemporaryDirectory() as d:
     check_ledger(Path(d))
     asyncio.run(check_asknews_research())
     asyncio.run(check_stops_at_cap())
+    asyncio.run(check_decided_forecasts_are_kept())
     check_run_skips_when_cycle_spent(Path(d))
 print("ALL MINIBENCH OFFLINE CHECKS PASSED")
