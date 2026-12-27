@@ -1,7 +1,7 @@
 name: Forecast on MiniBench
 
 # MiniBench only: 3 Sonnet 5.5 forecasts per question (no critic), Haiku 5.5 helpers,
-# $10 spend cap per two-week cycle and $3 per run.
+# $12 spend cap per two-week cycle and $3 per run.
 #
 # MiniBench questions are published around the clock over about two days per cycle and each
 # stays open for only 3 hours, so this checks every 20 minutes (offset from the seasonal
@@ -79,7 +79,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           PUBLISH_INPUT: ${{ inputs.publish }}
           MAX_QUESTIONS: ${{ inputs.max_questions }}
-          MINIBENCH_CYCLE_CAP_USD: "10"
+          MINIBENCH_CYCLE_CAP_USD: "12"
           MINIBENCH_RESERVE_USD: "0.5"
           MINIBENCH_SUMMARY_PATH: ${{ runner.temp }}/minibench_summary.json # numbers only, for status.json
           MAX_SPEND_USD: "3" # extra per-run stop inside the cycle cap
@@ -127,7 +127,7 @@ jobs:
             jq -r --arg k "$1" '.[$k] | if type == "number" then tostring else "null" end' "$SUMMARY" 2>/dev/null || echo null
           }
           cap=$(num cycle_cap_usd)
-          if [ "$cap" = "null" ]; then cap=10; fi
+          if [ "$cap" = "null" ]; then cap=12; fi
           dir=$(mktemp -d)
           cd "$dir"
           jq -n \

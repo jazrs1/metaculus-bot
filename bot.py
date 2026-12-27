@@ -29,7 +29,7 @@ Settings (environment variables, all optional):
 MiniBench mode (--mode minibench) ignores FORECAST_MODELS and HELPER_MODEL: it always
 forecasts with MINIBENCH_FORECAST_MODEL and uses MINIBENCH_HELPER_MODEL for parsing,
 summarizing and search filtering. It also keeps a spend cap per two-week MiniBench cycle:
-    MINIBENCH_CYCLE_CAP_USD   total model spend allowed per MiniBench cycle, default 10
+    MINIBENCH_CYCLE_CAP_USD   total model spend allowed per MiniBench cycle, default 12
     MINIBENCH_RESERVE_USD     stop starting new questions once less than this is left, default 0.5
     MINIBENCH_SPEND_LEDGER    JSON file that carries the cycle's spend between runs
     MINIBENCH_EXTRA_RESEARCH  "false" goes back to one news search with the raw question text;
@@ -820,7 +820,7 @@ def minibench_exit_code(reports: list) -> int:
 
 def run_minibench(bot: EnsembleCriticBot, client: MetaculusClient, args) -> list:
     cycle_id, cycle_name = resolve_minibench_cycle()
-    cap = float(_env("MINIBENCH_CYCLE_CAP_USD", "10"))
+    cap = float(_env("MINIBENCH_CYCLE_CAP_USD", "12"))
     reserve = float(_env("MINIBENCH_RESERVE_USD", "0.5"))
     ledger_path = Path(_env("MINIBENCH_SPEND_LEDGER", DEFAULT_LEDGER_PATH))
     spent = load_ledger(ledger_path).get(str(cycle_id), {}).get("spent_usd", 0.0)
