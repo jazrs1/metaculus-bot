@@ -150,6 +150,43 @@ _MAX_MASS_SHARE = 0.75
 _NOW_ANCHOR_HEIGHT = 0.001
 
 
+def _spread_ties(
+    values: list[float], steps: list[float], floor: float, ceiling: float
+) -> list[float]:
+    """Separate tied values by at least steps[i], moving everything as little as possible
+    (least squares), so a tied group ends up centered on its own value instead of drifting
+    to one side. Neighbors move only if the group needs their room. values must be sorted."""
+    # Smallest allowed gaps: the step for ties, and never more than the gap a pair already has.
+    offsets = [0.0]
+    for i in range(1, len(values)):
+        gap = values[i] - values[i - 1]
+        offsets.append(offsets[-1] + (min(steps[i - 1], gap) if gap > 0 else steps[i - 1]))
+    if floor + offsets[-1] > ceiling:  # range too narrow for those steps: space evenly
+        gap = (ceiling - floor) / max(len(values) - 1, 1)
+        return [floor + gap * i for i in range(len(values))]
+
+    # With the gaps subtracted this is isotonic regression: merge neighbors that are out of
+    # order and give each merged group its average.
+    tolerance = 1e-9 * (ceiling - floor)
+    groups: list[tuple[float, int]] = []  # (average, size)
+    for value, offset in zip(values, offsets):
+        average, size = value - offset, 1
+        while groups and groups[-1][0] > average + tolerance:
+            previous, count = groups.pop()
+            average = (previous * count + average * size) / (count + size)
+            size += count
+        groups.append((average, size))
+
+    spread: list[float] = []
+    for average, size in groups:
+        kept = min(max(average, floor), ceiling - offsets[-1])
+        for _ in range(size):
+            i = len(spread)
+            untouched = size == 1 and abs(kept - average) <= tolerance
+            spread.append(values[i] if untouched else kept + offsets[i])
+    return spread
+
+
 def repair_percentiles(
     percentiles: list[Percentile],
     question: NumericQuestion | DateQuestion,
@@ -160,7 +197,8 @@ def repair_percentiles(
     - values end up strictly increasing and inside the question's range
     - date questions: no value earlier than the current time, and a tiny anchor
       at "now" so the curve puts (almost) nothing in the past
-    - ties, and only ties, are spread by a step sized to the question's range
+    - ties, and only ties, are spread around their value by a step sized to the
+      question's range
 
     An OPEN bound is the exception to spreading. Several percentiles sitting at
     or past an open bound mean "the answer is beyond the range", so they are
@@ -245,17 +283,8 @@ def repair_percentiles(
         for i in range(1, len(values))
     ]
     before_spread = list(values)
-    for i in range(1, len(values)):
-        if values[i] <= values[i - 1]:
-            values[i] = values[i - 1] + steps[i - 1]
-    if values[-1] > ceiling:
-        values[-1] = ceiling
-        for i in range(len(values) - 2, -1, -1):
-            if values[i] >= values[i + 1]:
-                values[i] = values[i + 1] - steps[i]
-    if values[0] < floor:  # range too narrow for those steps: space evenly
-        gap = (ceiling - floor) / max(len(values) - 1, 1)
-        values = [floor + gap * i for i in range(len(values))]
+    if any(values[i] <= values[i - 1] for i in range(1, len(values))):
+        values = _spread_ties(values, steps, floor, ceiling)
     if values != before_spread:
         notes.append("tied values were spread a small step apart")
 

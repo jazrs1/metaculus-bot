@@ -136,12 +136,42 @@ async def check_percentile_repair(bot):
     tight = [Percentile(percentile=h, value=v) for h, v in zip(heights, [40, 40.01, 40.02, 40.03, 40.04, 40.05])]
     fixed, notes = b.repair_percentiles(tight, nq)
     assert fixed == tight and notes == [], (fixed, notes)
-    # a tie on that discrete question moves only the tied value, by well under one outcome
+    # a tie on that discrete question moves only the tied values, by well under one outcome each way
     tied = [Percentile(percentile=h, value=v) for h, v in zip(heights, [1, 2, 2, 3, 4, 5])]
     fixed, notes = b.repair_percentiles(tied, disc)
     values = [p.value for p in fixed]
-    assert values[:2] == [1, 2] and values[3:] == [3, 4, 5] and 2 < values[2] < 2.5 and notes, fixed
+    assert values[0] == 1 and values[3:] == [3, 4, 5] and notes, fixed
+    assert 1.5 < values[1] < 2 < values[2] < 2.5 and abs(values[1] + values[2] - 4) < 1e-9, fixed
     NumericDistribution.from_question(fixed, disc).get_cdf()
+
+    # Ties are centered on their value, not pushed up from it (dry run, question 47078: the source
+    # said 8.94, and 8.94 / 8.94 / 8.94 / 8.94 became 8.94 / 8.967 / 8.993 / 9.02).
+    river = NumericQuestion(question_text="River level?", id_of_post=5, id_of_question=5, lower_bound=7,
+        upper_bound=11, open_lower_bound=True, open_upper_bound=True)
+    known = [Percentile(percentile=h, value=v) for h, v in zip(heights, [8.8, 8.94, 8.94, 8.94, 8.94, 9.08])]
+    fixed, notes = b.repair_percentiles(known, river)
+    values = [p.value for p in fixed]
+    assert (values[0], values[-1]) == (8.8, 9.08) and strictly_increasing(values) and notes, fixed
+    assert abs(sum(values[1:5]) / 4 - 8.94) < 1e-9 and abs(values[1] + values[4] - 2 * 8.94) < 1e-9, fixed
+
+    # Random forecasts full of ties: always increasing, inside the range, usable, and a mirrored
+    # forecast gives the mirrored result, so neither direction is favored.
+    import random
+    rng = random.Random(0)
+    even = [0.1, 0.3, 0.5, 0.7, 0.9]
+    for trial in range(400):
+        is_open = trial % 2 == 0
+        rq = NumericQuestion(question_text="?", id_of_post=6, id_of_question=6, lower_bound=0, upper_bound=100,
+            open_lower_bound=is_open, open_upper_bound=is_open)
+        raw = sorted(rng.choice([2, 3, 3.1, 50, 50.2, 97, 98, rng.uniform(2, 98)]) for _ in even)
+        fixed, _ = b.repair_percentiles([Percentile(percentile=h, value=v) for h, v in zip(even, raw)], rq)
+        values = [p.value for p in fixed]
+        assert strictly_increasing(values) and values[0] >= 0 and values[-1] <= 100, (raw, values)
+        mirrored, _ = b.repair_percentiles(
+            [Percentile(percentile=h, value=100 - v) for h, v in zip(even, reversed(raw))], rq)
+        assert all(abs(100 - m.value - v) < 1e-6 for m, v in zip(reversed(mirrored), values)), (raw, values)
+        if trial < 100:
+            NumericDistribution.from_question(fixed, rq).get_cdf()
 
     # Through the bot itself (template code path): the repair runs and the reasoning says so.
     async def date_answer(self, prompt, system_prompt=None): return "Percentile 10: 2027-04-15 ... Percentile 90: 2027-05-29"
