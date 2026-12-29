@@ -25,7 +25,7 @@ import re
 import socket
 from collections import defaultdict
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
 from urllib.robotparser import RobotFileParser
@@ -38,7 +38,7 @@ logger = logging.getLogger(__name__)
 USER_AGENT = "realm-bot/1.0 (+https://github.com/jazrs1/metaculus-bot)"
 REQUEST_TIMEOUT = 15  # seconds, per request
 SECTION_TIMEOUT = 45  # seconds, for all source pages or all weather lookups of a question
-MAX_BYTES = 2_000_000  # stop reading a response after this much
+MAX_BYTES = 5_000_000  # stop reading a response after this much
 MAX_REDIRECTS = 4
 MAX_LINKS_TRIED = 4
 MAX_PAGES_USED = 2
@@ -184,6 +184,25 @@ async def _check_public(url: str) -> None:
             raise FetchError("not a public address")
 
 
+def decode_page(body: bytes, header_charset: str | None) -> str:
+    """Decode with the charset from the HTTP header, else the one the page names itself (many
+    older Japanese and Chinese pages only do that), else UTF-8."""
+    if body.startswith(b"\xef\xbb\xbf"):
+        header_charset = "utf-8-sig"
+    declared = re.search(rb"""<(?:meta|\?xml)[^>]{0,200}?(?:charset|encoding)\s*=\s*["']?\s*([\w.:-]+)""",
+                         body[:4096], re.IGNORECASE)
+    for name in (header_charset, declared and declared.group(1).decode("ascii", "replace")):
+        if name:
+            # Browsers read "shift_jis" as its superset cp932, and "gb2312" as gb18030.
+            name = {"shift_jis": "cp932", "shift-jis": "cp932", "x-sjis": "cp932", "gb2312": "gb18030",
+                    "gbk": "gb18030"}.get(name.lower(), name)
+            try:
+                return body.decode(name, errors="replace")
+            except (LookupError, ValueError):
+                continue
+    return body.decode("utf-8", errors="replace")
+
+
 async def fetch(client: httpx.AsyncClient, url: str) -> tuple[int, str, str, str]:
     """GET a URL. Returns (status, content type, text, final URL)."""
     for _ in range(MAX_REDIRECTS + 1):
@@ -197,11 +216,7 @@ async def fetch(client: httpx.AsyncClient, url: str) -> tuple[int, str, str, str
                 body += chunk
                 if len(body) >= MAX_BYTES:
                     break
-            encoding = response.encoding or "utf-8"
-            try:
-                text = body.decode(encoding, errors="replace")
-            except LookupError:
-                text = body.decode("utf-8", errors="replace")
+            text = decode_page(body, response.charset_encoding)
             kind = response.headers.get("content-type", "").split(";")[0].strip().lower()
             return response.status_code, kind, text, url
     raise FetchError("too many redirects")
@@ -283,6 +298,15 @@ class _TextExtractor(HTMLParser):
             self.parts.append(re.sub(r"\s+", " ", data))
 
 
+def _json_value(key: str, value) -> str:
+    """Timestamps such as 1769731200 become dates, so the model and pick_excerpt can read them."""
+    if re.search(r"date|time|(^|_)ts$|(^|_)t$", key, re.IGNORECASE) and str(value).isdigit():
+        seconds = int(value) / (1000 if int(value) > 10**11 else 1)
+        if 946_684_800 <= seconds <= 4_102_444_800:  # years 2000 to 2100
+            return f"{datetime.fromtimestamp(seconds, tz=timezone.utc):%Y-%m-%d}"
+    return str(value)
+
+
 def _json_lines(value, path: str = "") -> list[str]:
     """One line per record, so an excerpt never separates a number from its name."""
     if isinstance(value, dict):
@@ -294,7 +318,7 @@ def _json_lines(value, path: str = "") -> list[str]:
                 flat[key] = item
         value = flat
         nested = {k: v for k, v in value.items() if isinstance(v, (dict, list))}
-        plain = "; ".join(f"{k}: {v}" for k, v in value.items() if k not in nested)
+        plain = "; ".join(f"{k}: {_json_value(str(k), v)}" for k, v in value.items() if k not in nested)
         lines = [f"{path}: {plain}" if path else plain] if plain else []
         for key, item in nested.items():
             lines += _json_lines(item, str(key))
@@ -358,15 +382,57 @@ def is_empty_shell(text: str, question_text: str) -> bool:
     )
 
 
+_MONTHS = {name: number for number, name in enumerate(
+    "jan feb mar apr may jun jul aug sep oct nov dec".split(), start=1)}
+# German, Spanish and French abbreviations that differ from English
+_MONTHS |= {"mär": 3, "mai": 5, "okt": 10, "dez": 12, "ene": 1, "abr": 4, "ago": 8, "dic": 12, "fév": 2, "avr": 4, "aoû": 8, "déc": 12}
+
+
+def line_date(line: str) -> date | None:
+    """The first full date in a line, in the usual web formats."""
+    for pattern, order in (
+        (r"\b(20\d\d)[-/.](\d{1,2})[-/.](\d{1,2})(?!\d)", "ymd"),
+        (r"(20\d\d)\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日", "ymd"),
+        (r"\b(\d{1,2})[-.](\d{1,2})[-.](20\d\d)\b", "dmy"),
+        (r"\b(\d{1,2})/(\d{1,2})/(20\d\d)\b", "mdy"),
+        (r"\b([^\W\d_]{3})[^\W\d_]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(20\d\d)\b", "mdy"),
+        (r"\b(\d{1,2})\.?\s+([^\W\d_]{3})[^\W\d_]*\.?,?\s+(20\d\d)\b", "dmy"),
+    ):
+        match = re.search(pattern, line)
+        if not match:
+            continue
+        part = dict(zip(order, match.groups()))
+        month = _MONTHS.get(part["m"].lower()) if part["m"].isalpha() else int(part["m"])
+        try:
+            return date(int(part["y"]), month or 0, int(part["d"]))
+        except ValueError:
+            try:  # 28/12/2026 is day first
+                return date(int(part["y"]), int(part["d"]), month or 0)
+            except ValueError:
+                continue
+    return None
+
+
 def pick_excerpt(text: str, question_text: str, limit: int = PAGE_CHARS) -> str:
-    """The parts of a long page that share words with the question, in page order."""
+    """The parts of a long page that share words with the question, in page order. Between
+    equally good lines, the ones dated closest to today win: a long table or data file is
+    usually wanted for its newest rows, wherever the page puts them."""
     if len(text) <= limit:
         return text
     lines = [line[:400] for line in text.splitlines()]
     scores = score_lines(lines, question_text)
+    today = datetime.now(timezone.utc).date()
+    dates = [line_date(line) for line in lines]
+    age = [abs((today - day).days) if day else 10**6 for day in dates]
     chosen: set[int] = set()
     used = 0
-    for index in sorted(range(len(lines)), key=lambda i: (-scores[i], i)):
+    # A table's column names sit just above its first dated row.
+    for index in range(1, len(lines) - 4):
+        if dates[index - 1] is None and all(dates[index : index + 5]):
+            if used + len(lines[index - 1]) + 1 <= limit * 0.2:
+                chosen.add(index - 1)
+                used += len(lines[index - 1]) + 1
+    for index in sorted(range(len(lines)), key=lambda i: (-scores[i], age[i], i)):
         for near in (index, index + 1, index + 2, index - 1):  # values often sit next to the label
             if 0 <= near < len(lines) and near not in chosen and used + len(lines[near]) + 1 <= limit:
                 chosen.add(near)

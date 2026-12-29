@@ -142,6 +142,37 @@ def check_page_text():
     assert not r.is_empty_shell(menu.replace("Please turn on JavaScript to use this page.", ""), title)
 
 
+def check_encoding():
+    page = '<html><head><meta http-equiv="Content-Type" content="text/html; charset=%s"></head><body>実質賃金 前年同月比 11月</body></html>'
+    for named, codec in (("Shift_JIS", "cp932"), ("EUC-JP", "euc_jp"), ("utf-8", "utf-8")):
+        assert "実質賃金" in r.decode_page((page % named).encode(codec), None), named
+    assert "実質賃金" in r.decode_page("実質賃金".encode("cp932"), "shift_jis")  # HTTP header
+    assert "實質" in r.decode_page('<meta charset="big5">實質'.encode("big5"), None)
+    assert r.decode_page("é".encode(), "no-such-charset") == "é" and r.decode_page("é".encode(), None) == "é"
+
+
+def check_newest_rows():
+    import json
+    from datetime import date, datetime, timedelta, timezone
+    for text, want in (("2026-12-28", (2026, 12, 28)), ("Dec 15, 2026 | 123.14", (2026, 12, 15)), ("14-12-2026 | 6.82 mts", (2026, 12, 14)),
+                       ("12/28/2026", (2026, 12, 28)), ("28/12/2026", (2026, 12, 28)), ("15. Dezember 2026", (2026, 12, 15)),
+                       ("2026年12月15日", (2026, 12, 15))):
+        assert r.line_date(text) == date(*want), (text, r.line_date(text))
+    for text in ("no date", "version 12.5", "2026", "Mar 45, 2026", "99-99-2026"):
+        assert r.line_date(text) is None, (text, r.line_date(text))
+    today = datetime.now(timezone.utc).date()
+    days = [today - timedelta(days=n) for n in range(400)]
+    stamp = lambda day: int(datetime(day.year, day.month, day.day, tzinfo=timezone.utc).timestamp())
+    for order in (days, days[::-1]):  # newest first and newest last
+        series = r.page_to_text("application/json", json.dumps([{"date": stamp(day), "tvl": 40000 + n} for n, day in enumerate(order)]))
+        excerpt = r.pick_excerpt(series, "What will the total value locked on Stable be?")
+        assert f"date: {today}; tvl:" in excerpt and f"{today - timedelta(days=20)}" in excerpt, excerpt[:200]
+        assert f"{days[-1]}" not in excerpt and len(excerpt) <= r.PAGE_CHARS + 50
+        table = "Menu\nDate | Open | Close\n" + "\n".join(f"{day:%b %d, %Y} | 1 | {n}" for n, day in enumerate(order))
+        excerpt = r.pick_excerpt(table, "What will Nvidia close at?")
+        assert "Date | Open | Close" in excerpt and f"{today:%b %d, %Y}" in excerpt, excerpt[:200]
+
+
 async def check_private_addresses():
     for url in ("http://127.0.0.1/", "http://10.0.0.5/", "http://[::1]/", "ftp://a.example/", "https://a.example:8080/", "https://u:p@a.example/"):
         with fake_web()[1]:
@@ -219,6 +250,8 @@ async def check_bot():
 check_plan()
 check_links()
 check_page_text()
+check_encoding()
+check_newest_rows()
 asyncio.run(check_pages())
 asyncio.run(check_private_addresses())
 asyncio.run(check_weather())
